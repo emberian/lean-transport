@@ -1,0 +1,11 @@
+name = "transport"
+version = "0.1.0"
+defaultTargets = ["transport"]
+
+[[lean_lib]]
+name = "Transport"
+
+[[lean_exe]]
+name = "transport"
+root = "Main"
+supportInterpreter = true
