@@ -77,6 +77,24 @@ def oleanPath (out : FilePath) (m : Name) : FilePath :=
 
 def reportPath (out : FilePath) (m : Name) : FilePath := out / "reports" / (m.toString ++ ".json")
 
+/-- Lean resolves a module by the first search-path entry holding its ROOT PACKAGE directory
+(`findWithExt`), so a shadow directory holding `Dregg2/` hides every `Dregg2.*` olean that is not in
+it. The shadow therefore gets a symlink to the base olean of every module of a touched package that
+the change does NOT reach. Reached modules are never linked: their workers write fresh files, and
+writing through a link would corrupt the base build. -/
+def linkFarm (out : FilePath) (sp : System.SearchPath) (g : Graph) (reach : Std.HashSet Name) : IO Unit := do
+  let roots : Std.HashSet Name := reach.fold (fun s m => s.insert m.getRoot) {}
+  let mut n := 0
+  for (m, _) in g.files.toList do
+    if reach.contains m || !roots.contains m.getRoot then continue
+    let some (src : FilePath) ← Lean.SearchPath.findModuleWithExt sp "olean" m | continue
+    let dst := oleanPath out m
+    if ← dst.pathExists then continue
+    if let some d := dst.parent then IO.FS.createDirAll d
+    let _ ← IO.Process.output { cmd := "ln", args := #["-s", src.toString, dst.toString] }
+    n := n + 1
+  IO.println s!"transport: linked {n} unreached base oleans into the shadow"
+
 def runDriver (c : DCfg) : IO UInt32 := do
   let root ← IO.FS.realPath c.root
   IO.FS.createDirAll c.out
@@ -89,6 +107,7 @@ def runDriver (c : DCfg) : IO UInt32 := do
   IO.println s!"transport: {g.files.size} modules in the tree; {seeds.size} changed; {reach.size} reached"
   IO.FS.createDirAll (c.out / "olean"); IO.FS.createDirAll (c.out / "reports")
   let base := (← IO.getEnv "LEAN_PATH").getD ""
+  linkFarm c.out (System.SearchPath.parse base) g reach
   let lp := (c.out / "olean").toString ++ (if base.isEmpty then "" else ":" ++ base)
   let app ← IO.appPath
   -- Kahn over the reached set
@@ -125,16 +144,20 @@ def runDriver (c : DCfg) : IO UInt32 := do
     let ok ← if rc == 0 then (oleanPath c.out m).pathExists else pure false
     let el := ((← IO.monoMsNow) - t0) / 1000
     IO.println s!"[{finished}/{reach.size} {el}s] {m}{if ok then "" else s!" (no olean, rc {rc}: dependents blocked)"}"
-    for d in rdeps.getD m #[] do
-      if !ok then blocked := blocked.insert d
-      let k := pending.getD d 1 - 1
-      pending := pending.insert d k
-      if k == 0 then
-        if blocked.contains d then
-          -- propagate the block without running it
-          blocked := blocked.insert d
-          for d2 in rdeps.getD d #[] do blocked := blocked.insert d2
-        else ready := ready.push d
+    -- settle `m`, and transitively every dependent that a failure blocks
+    let mut settle : List (Name × Bool) := [(m, ok)]
+    while true do
+      match settle with
+      | [] => break
+      | (x, xok) :: rest =>
+        settle := rest
+        for d in rdeps.getD x #[] do
+          if !xok then blocked := blocked.insert d
+          let k := pending.getD d 1 - 1
+          pending := pending.insert d k
+          if k == 0 then
+            if blocked.contains d then settle := (d, false) :: settle
+            else ready := ready.push d
   -- aggregate
   let mut reports : Array ModuleReport := #[]
   for m in reach.toList do

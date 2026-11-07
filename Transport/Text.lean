@@ -29,9 +29,14 @@ partial def findKind? (stx : Syntax) (p : SyntaxNodeKind → Bool) : Option Synt
   if p stx.getKind then some stx
   else stx.getArgs.findSome? (findKind? · p)
 
+/-- Constructors a concrete literal may mention. -/
+def literalIdents : List Name :=
+  [`some, `none, `true, `false, `Option.some, `Option.none, `Bool.true, `Bool.false, `List.nil, `List.cons]
+
+/-- Does `stx` mention an identifier other than a data constructor (so it is not a closed literal)? -/
 partial def hasIdent (stx : Syntax) : Bool :=
   match stx with
-  | .ident .. => true
+  | .ident _ _ n _ => !literalIdents.contains n.eraseMacroScopes
   | .node _ _ args => args.any hasIdent
   | _ => false
 

@@ -202,9 +202,74 @@ structure St where
   cs : Command.State
   records : Array Record := #[]
   patched : Bool := false
+  /-- Byte offsets of `transport:gen` markers already regenerated. -/
+  genDone : Array Nat := #[]
+  /-- Where the previous command's syntax ended: the parser has already consumed the comments
+  after it (they are trailing whitespace), so generated-region markers are looked for from here. -/
+  prevTail : String.Pos.Raw := 0
+
+def tailOf (stx : Syntax) (ps : Parser.ModuleParserState) : String.Pos.Raw :=
+  (stx.getTailPos? true).getD ps.pos
+
+def genMarker := "-- transport:gen "
+def genEnd := "-- transport:end"
+
+/-- Scan the comments between `pos` and the next command for a `-- transport:gen TERM` line.
+Returns (marker offset, TERM, region start, region end): the region is every line after the marker
+up to the line holding `-- transport:end`. -/
+def findGen (text : String) (pos : String.Pos.Raw) : Option (Nat × String × String.Pos.Raw × String.Pos.Raw) := Id.run do
+  let rest := slice text pos text.rawEndPos
+  let mut off := pos.byteIdx
+  for ln in rest.splitOn "\n" do
+    let t := ln.trimAscii.copy
+    if t.startsWith genMarker then
+      let term := (t.drop genMarker.length).copy.trimAscii.copy
+      let rs := off + ln.utf8ByteSize + 1
+      let tail := slice text ⟨rs⟩ text.rawEndPos
+      match tail.splitOn genEnd with
+      | before :: _ :: _ =>
+        -- the region ends at the start of the `transport:end` line
+        let lines := before.splitOn "\n"
+        let lastLen := (lines.getLast?.getD "").utf8ByteSize
+        return some (off, term, ⟨rs⟩, ⟨rs + before.utf8ByteSize - lastLen⟩)
+      | _ => return none
+    if t.isEmpty || t.startsWith "--" then
+      off := off + ln.utf8ByteSize + 1
+      continue
+    return none
+  return none
+
+/-- Evaluate a `String`-valued generator `term` in state `cs` (what it prints, verbatim). -/
+def evalString (cs : Command.State) (term : String) : IO (Except String String) := do
+  let src := s!"#eval IO.print ({term} : String)"
+  let ictx := Parser.mkInputContext src "<transport-gen>"
+  let o ← elabOne ictx {} cs
+  let errs := errorsOf o.msgs
+  if !errs.isEmpty then
+    return .error (String.intercalate "\n" ((← errs.mapM (·.data.toString)).toList))
+  let infos ← (o.msgs.filter (·.severity == .information)).mapM (·.data.toString)
+  return .ok (String.join infos.toList)
 
 partial def loop (cfg : Cfg) (st : St) : IO St := do
   let pre := st.cs
+  -- a generated region: its text IS its generator's output in the current environment
+  if let some (moff, term, rb, re) := findGen st.text st.prevTail then
+    if !st.genDone.contains moff then
+      let line := (st.ictx.fileMap.toPosition ⟨moff⟩).line
+      match ← evalString pre term with
+      | .error e =>
+        let r : Record := { name := s!"gen@{line}", kind := "transport-gen", line := line, endLine := line, status := .residual, errors := #[{ line := line, col := 0, text := s!"generator `{term}` failed: {e}" }] }
+        return ← loop cfg { st with records := st.records.push r, genDone := st.genDone.push moff }
+      | .ok gen =>
+        let gen := if gen.endsWith "\n" || gen.isEmpty then gen else gen ++ "\n"
+        let old := slice st.text rb re
+        if gen == old then
+          return ← loop cfg { st with genDone := st.genDone.push moff }
+        let text' := splice st.text rb re gen
+        let ictx' := Parser.mkInputContext text' st.ictx.fileName
+        let e : Edit := { strategy := s!"regenerate[{term}]", old := old, new := gen }
+        let r : Record := { name := s!"gen@{line}", kind := "transport-gen", line := line, endLine := line, status := .rewritten, edits := #[e] }
+        return ← loop cfg { st with text := text', ictx := ictx', ps := { st.ps with pos := rb }, records := st.records.push r, genDone := st.genDone.push moff, patched := true }
   let o ← elabOne st.ictx st.ps pre
   if Parser.isTerminalCommand o.stx then return { st with cs := o.cs, ps := o.ps }
   let fm := st.ictx.fileMap
@@ -216,11 +281,11 @@ partial def loop (cfg : Cfg) (st : St) : IO St := do
   if errs.isEmpty then
     let records := if structural.contains kind then st.records
       else st.records.push { name := name, kind := kind, line := line, endLine := endLine, status := .closed }
-    return ← loop cfg { st with ps := o.ps, cs := o.cs, records }
+    return ← loop cfg { st with ps := o.ps, cs := o.cs, records, prevTail := tailOf o.stx o.ps }
   let diags ← diagsOf errs
   if !cfg.repair then
     let r : Record := { name := name, kind := kind, line := line, endLine := endLine, status := .broken, errors := diags }
-    return ← loop cfg { st with ps := o.ps, cs := o.cs, records := st.records.push r }
+    return ← loop cfg { st with ps := o.ps, cs := o.cs, records := st.records.push r, prevTail := tailOf o.stx o.ps }
   -- phase 1: the edits the change itself implies (renames, term rewrites); kept even if not enough
   let mut text := st.text
   let mut ictx := st.ictx
@@ -232,7 +297,7 @@ partial def loop (cfg : Cfg) (st : St) : IO St := do
     text := t'; ictx := ictx'; cur := o'; edits := #[e]
     if (errorsOf o'.msgs).isEmpty then
       let r : Record := { name := name, kind := kind, line := line, endLine := endLine, status := .rewritten, errors := diags, edits := edits }
-      let st' : St := { text := text, ictx := ictx, ps := o'.ps, cs := o'.cs, records := st.records.push r, patched := true }
+      let st' : St := { st with text := text, ictx := ictx, ps := o'.ps, cs := o'.cs, records := st.records.push r, patched := true, prevTail := tailOf o'.stx o'.ps }
       return ← loop cfg st'
   -- phase 2: re-type pins, re-prove
   let curDiags ← diagsOf (errorsOf cur.msgs)
@@ -244,10 +309,10 @@ partial def loop (cfg : Cfg) (st : St) : IO St := do
     if (errorsOf o'.msgs).isEmpty then
       let edit : Edit := { strategy := c.strategy, old := slice text c.b c.e, new := c.new }
       let r : Record := { name := name, kind := kind, line := line, endLine := endLine, status := c.status, errors := diags, edits := edits.push edit }
-      let st' : St := { text := text', ictx := ictx', ps := o'.ps, cs := o'.cs, records := st.records.push r, patched := true }
+      let st' : St := { st with text := text', ictx := ictx', ps := o'.ps, cs := o'.cs, records := st.records.push r, patched := true, prevTail := tailOf o'.stx o'.ps }
       return ← loop cfg st'
   let r : Record := { name := name, kind := kind, line := line, endLine := endLine, status := .residual, errors := curDiags, edits := edits }
-  loop cfg { st with text := text, ictx := ictx, ps := cur.ps, cs := cur.cs, records := st.records.push r, patched := st.patched || !edits.isEmpty }
+  loop cfg { st with text := text, ictx := ictx, ps := cur.ps, cs := cur.cs, records := st.records.push r, patched := st.patched || !edits.isEmpty, prevTail := tailOf cur.stx cur.ps }
 
 /-- Re-elaborate module `mod` from `file`; write its olean to `olean?`, its repaired source to
 `patched?` (only if a repair was kept), and return the report. -/
@@ -267,7 +332,7 @@ def runModule (cfg : Cfg) (mod : Name) (file : System.FilePath) (olean? patched?
     return { rep with headerError := some (String.intercalate "\n" (ds.map (·.text)).toList) }
   let cs := Command.mkState env {} opts
   let cs := { cs with infoState := { enabled := false } }
-  let st ← loop cfg { text, ictx, ps, cs }
+  let st ← loop cfg { text, ictx, ps, cs, prevTail := (header.raw.getTailPos? true).getD 0 }
   rep := { rep with records := st.records, patched := st.patched }
   if let some p := olean? then
     if let some d := p.parent then IO.FS.createDirAll d
