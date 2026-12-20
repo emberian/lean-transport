@@ -444,6 +444,8 @@ end Fixture.ClusterBase
         c8 = transport("run", "Model", out8, *rel, rc=1)
         cluster, = [cl for cl in c8["clusters"] if cl["kind"] == "parametric"]
         signature = cluster["signature"]
+        assert cluster["bridge_verdict"] == "plausible" and cluster["tested_witnesses"] > 0, cluster
+        assert cluster["closed_bridge_stmt"].endswith(signature.split(" : ", 1)[1]), cluster
         assert signature == (
             "@[parametric] theorem score_readBox_rel : Transport.Parametricity.Rel.arr "
             "Fixture.Bridges.Matches Eq Fixture.Model.score Fixture.Model.readBox"
@@ -535,6 +537,79 @@ def bad (x : String) : Packet := x
         run_cmd(["lake", "env", "lean", "--stdin"], cwd=work_root,
                 stdin=patch.read_text().split("def bad")[0])
 
+        print("[extra] Screening true and false bridges after duplicate removal...")
+        bridge = work_root / "Fixture/ScreenBase.lean"
+        bridge.write_text("""namespace Fixture.Screen
+def echo (xs : List Nat) := xs
+def compact (xs : List Nat) := xs
+end Fixture.Screen
+""")
+        (work_root / "Fixture/ScreenA.lean").write_text("""import Fixture.ScreenBase
+open Fixture.Screen
+theorem echo_ok (xs : List Nat) : echo xs = xs := by rfl
+theorem length_ok : ∀ _unused : Nat, ∀ ys : List Nat, (compact ys).length = ys.length := by
+  intro junk ys
+  let xs := ys
+  change (compact xs).length = xs.length
+  try rfl
+theorem guarded (xs : List Nat) (_h : False) : (compact xs).length = xs.length := by rfl
+""")
+        (work_root / "Fixture/ScreenB.lean").write_text("""import Fixture.ScreenBase
+open Fixture.Screen
+theorem also_ok (items : List Nat) : echo items = items := rfl
+theorem by_tactic (items : List Nat) : echo items = items := by rfl
+theorem another_length (items : List Nat) : (compact items).length = items.length := by rfl
+""")
+        run_cmd(["lake", "build", "Fixture.ScreenA", "Fixture.ScreenB"], cwd=work_root)
+        bridge.write_text("""namespace Fixture.Screen
+@[irreducible] def echo (xs : List Nat) := xs.reverse.reverse
+@[irreducible] def compact (xs : List Nat) := xs.eraseDups
+end Fixture.Screen
+""")
+        for mode, flags in [("broken", ["--no-repair"]), ("residual", [])]:
+            out = tmp_path / ("out-screen-" + mode)
+            c = transport("run", "ScreenBase", out, *flags, rc=1)
+            bad, good, *other = c["clusters"]
+            assert bad["rank"] == 1 and bad["count"] == 2 and good["count"] == 3
+            assert bad["bridge_verdict"] == "falsified" and bad["refutation_checked"], bad
+            assert bad["counterexample"] == "ys := [0, 0]", bad
+            assert bad["closed_bridge_stmt"] == (
+                "lemma missing_bridge_1 : ∀ (ys : List Nat), "
+                "List.length (Fixture.Screen.compact ys) = List.length ys"
+            ), bad
+            assert {d["counterexample"] for d in bad["details"]} == {
+                "ys := [0, 0]", "items := [0, 0]"
+            }
+            assert all(d["refutation_checked"] and d["status"] == mode for d in bad["details"])
+            assert good["bridge_verdict"] == "plausible" and good["tested_witnesses"] > 0, good
+            assert good["counterexample"] is None and not good["refutation_checked"]
+            assert good["closed_bridge_stmt"] == (
+                "lemma missing_bridge_2 : ∀ (xs : List Nat), Fixture.Screen.echo xs = xs"
+            ), good
+            if mode == "broken":
+                guarded, = other
+                assert guarded["signature"] == bad["signature"]
+                assert guarded["bridge_verdict"] == "vacuous_sample"
+                assert "False →" in guarded["closed_bridge_stmt"]
+                assert guarded["tested_witnesses"] == 0 and guarded["counterexample"] is None
+            rows = {r["name"]: r for m in c["modules"] for r in m["records"]}
+            assert rows["length_ok"]["bridgeGoals"][0]["source"] == "goalsAfter"
+            assert rows["also_ok"]["bridgeGoals"][0]["source"] == "probe"
+            md = (out / "census.md").read_text()
+            assert md.index("P0") < md.index("Spec-Sensitivity Analysis")
+            assert "FALSIFIED" in md and "ys := [0, 0]" in md and "kernel checked" in md
+            assert f"PLAUSIBLE ({good['tested_witnesses']} witnesses)" in md
+            assert bad["closed_bridge_stmt"] in md and good["closed_bridge_stmt"] in md
+        # Replay both types against the changed definitions using Lean core syntax.
+        core_stmt, = [line for line in md.splitlines() if line.startswith("theorem missing_bridge_2 ")]
+        replay = bridge.read_text() + core_stmt
+        replay += " := by intro xs; unfold Fixture.Screen.echo; simp\n"
+        replay += "example : ¬ (" + bad["closed_bridge_stmt"].split(" : ", 1)[1] + ") := by\n"
+        replay += "  intro h\n  have := h [0, 0]\n  unfold Fixture.Screen.compact at this\n"
+        replay += "  exact (by decide : ¬ (1 = 2)) this\n"
+        run_cmd(["lake", "env", "lean", "--stdin"], cwd=work_root, stdin=replay)
+        print("      PASS: replayed the true bridge and refuted the false one.")
+
         print("[10/10] Checking transitive import failure and shadow reuse...")
         rep = work_root / "Fixture/Rep.lean"
         rep.write_text("import Fixture.DoesNotExist\n" + rep.read_text())
@@ -550,6 +625,9 @@ def bad (x : String) : Packet := x
         failure = transport("sensitivity", "TransferA", out1, rc=1)
         assert failure["reached"] == 1 and failure["modules"][0]["headerError"]
         print("      PASS: stale artifacts could not hide a missing import.")
+
+    print("[extra] Checking typed bridge screening and refutations...")
+    run_cmd(["lake", "env", "lean", "tests/BridgeFalsifyTest.lean"], cwd=REPO_ROOT)
 
     print("[extra] Checking monadic refinement, program synthesis and proof axioms...")
     checked = run_cmd(["lake", "env", "lean", "tests/MonadAndAutorefTest.lean"], cwd=REPO_ROOT)

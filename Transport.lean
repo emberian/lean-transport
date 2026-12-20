@@ -1,5 +1,6 @@
 module
 public import Transport.Parametricity
+public import Transport.BridgeFalsify
 public import Transport.EUnif
 public import Transport.Search
 public import Transport.MonadRel

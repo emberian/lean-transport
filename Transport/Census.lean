@@ -1,4 +1,5 @@
 import Lean
+import Transport.BridgeFalsify
 
 /-! The census: what happened to every command of every module the change reaches. -/
 
@@ -72,6 +73,26 @@ structure Finding where
   detail : String
   deriving ToJson, FromJson, Inhabited, BEq
 
+/-- A worker retains the correspondence between a displayed target and the
+closed proposition checked in its original elaboration environment. -/
+structure BridgeGoal where
+  rawGoal : String
+  locals : Array String := #[]
+  closedType : Option String := none
+  screen : BridgeFalsify.Result := {}
+  source : String
+  deriving ToJson, FromJson, Inhabited
+
+/-- Common fields on clusters and individual waiting declarations. -/
+structure BridgeEvidence where
+  bridge_verdict : BridgeFalsify.Verdict := .non_executable
+  counterexample : Option String := none
+  refutation_checked : Bool := false
+  tested_witnesses : Nat := 0
+  closed_bridge_stmt : Option String := none
+  screen_reason : Option String := none
+  deriving ToJson, FromJson, Inhabited
+
 structure Record where
   name : String
   kind : String
@@ -83,6 +104,7 @@ structure Record where
   errors : Array Diag := #[]
   edits : Array Edit := #[]
   goals : Array String := #[]
+  bridgeGoals : Array BridgeGoal := #[]
   transferFailures : Array TransferFailure := #[]
   ratchetFindings : Array Finding := #[]
   ratchetRejections : Array String := #[]

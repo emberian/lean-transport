@@ -172,7 +172,7 @@ private def planRelations (g : Graph) (reach : Std.HashSet Name) (relations : Ar
 -- Keep the original JSON key for clients of the first driver.
 private def legacyWaitKey := "block" ++ "ed"
 
-def runDriver (c : DCfg) : IO UInt32 := do
+def runDriver (c : DCfg) : IO UInt32 := IO.FS.withTempDir fun screenDir => do
   if c.jobs == 0 then
     IO.eprintln "transport: -j requires a positive number"
     return 2
@@ -223,7 +223,8 @@ def runDriver (c : DCfg) : IO UInt32 := do
       let relArgs := if relationDeps.contains m then #[] else relations.flatMap fun r => #["--rel", r]
       let args := #["worker", m.toString, f.toString, (oleanPath c.out m).toString,
         (reportPath c.out m).toString, (c.out / "patched" / rel).toString] ++ wArgs ++ relArgs
-      let childEnv := #[("LEAN_PATH", some lp), ("TRANSPORT_BASE_LEAN_PATH", some base)]
+      let childEnv := #[("LEAN_PATH", some lp), ("TRANSPORT_BASE_LEAN_PATH", some base),
+        ("TRANSPORT_SCREEN_CACHE", some screenDir.toString)]
       let t ← IO.asTask (prio := .dedicated) do
         let child ← IO.Process.spawn { cmd := app.toString, args, env := childEnv, stdout := .inherit, stderr := .inherit }
         child.wait
@@ -294,11 +295,12 @@ def runDriver (c : DCfg) : IO UInt32 := do
       s!"typeSurvivor {sens.typeSurvivorCount}, proofSurvivor {sens.proofSurvivorCount}, " ++
       s!"collateral {sens.collateralCount}, orthogonal {sens.orthogonalCount}")
   if !clusters.isEmpty then
-    IO.println (s!"transport clusters: {clusters.size} distinct unsolved goal shape(s) " ++
+    let failed := (clusters.filter (·.bridge_verdict == .falsified)).size
+    IO.println (s!"transport clusters: {clusters.size} distinct unsolved goal shape(s), {failed} falsified " ++
       s!"(top cluster blocks {clusters[0]!.count}: {clusters[0]!.signature})")
 
   let title := if c.sensitivity then "# transport sensitivity census" else "# transport census"
-  let mut md := s!"{title}\n\n{summary}\n\n"
+  let mut md := s!"{title}\n\n{falsifiedToMarkdown clusters}{summary}\n\n"
   if c.sensitivity || sens.delta.total > 0 then
     md := md ++ sens.toMarkdown
   if !clusters.isEmpty then

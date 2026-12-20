@@ -3,7 +3,7 @@ import Transport.Census
 /-!
 # Maestro-style residual goal clustering
 
-Extracts unsolved `⊢ <goal>` blocks from Lean's diagnostic messages across all `residual` and
+Groups typed tactic goals and diagnostic fallbacks across all `residual` and
 `broken` commands, canonicalizes metavariables (`?m.123` → `?_`), whitespace/linebreaks, and
 local/binder variable names (alpha-normalizing goal-local variables in order of first occurrence
 while preserving global constants and `.field` projections), groups identical/alpha-similar
@@ -14,7 +14,7 @@ for `census.json` and `census.md`.
 namespace Transport
 open Lean
 
-structure WaitingDecl where
+structure WaitingDecl extends BridgeEvidence where
   module : String
   name : String
   line : Nat
@@ -27,7 +27,7 @@ structure WaitingDecl where
   failure_scope : String := "uncertain"
   deriving ToJson, FromJson, Inhabited
 
-structure GoalCluster where
+structure GoalCluster extends BridgeEvidence where
   rank : Nat
   kind : String
   signature : String
@@ -279,72 +279,113 @@ def canonicalizeGoal (ctxVars : Array String) (rawGoal : String) : String := Id.
 
   return s!"⊢ {collapseWs out}"
 
-/-- Cluster all unsolved `⊢ <goal>` blocks across `residual` and `broken` commands in `reports`. -/
+private def candidatesFor (r : Record) : Array BridgeGoal := Id.run do
+  let mut goals := r.bridgeGoals
+  -- Legacy reports and diagnostics with no recoverable typed goal still
+  -- contribute to the waiting list, never to positive sample counts.
+  if !goals.any (·.source != "parametric") then
+    for text in r.errors.map (·.text) ++ r.goals do
+      for (locals, rawGoal) in extractGoalsFromText text do
+        goals := goals.push { rawGoal, locals, source := "diagnostic"
+                              screen := { reason := some "no typed goal in diagnostic" } }
+  for failure in r.transferFailures do
+    for sig in failure.missingBridges do
+      unless goals.any (·.rawGoal == sig) do
+        goals := goals.push { rawGoal := sig, source := "parametric"
+                              screen := { reason := some "no typed relational goal" } }
+  return goals
+
+private def evidence (g : BridgeGoal) : BridgeEvidence := {
+  bridge_verdict := g.screen.verdict
+  counterexample := g.screen.counterexample
+  refutation_checked := g.screen.refutationChecked
+  tested_witnesses := g.screen.testedWitnesses
+  closed_bridge_stmt := g.closedType
+  screen_reason := g.screen.reason
+}
+
+/-- Retain the familiar target signatures. When assumptions change a verdict,
+keep the clusters separate so a counterexample never condemns a guarded goal. -/
 def clusterResidualGoals (reports : Array ModuleReport) : Array GoalCluster := Id.run do
-  let mut bySig : Std.HashMap String (String × Array String × Array WaitingDecl) := {}
+  let mut bySig : Std.HashMap (String × BridgeFalsify.Verdict) GoalCluster := {}
   for rep in reports do
     for rec in rep.records do
       if rec.status != .residual && rec.status != .broken then continue
-      let sources := (rec.errors.map (·.text)) ++ rec.goals
-      let goals := sources.flatMap extractGoalsFromText
-      let remaining := goals.map fun (_, goal) => collapseWs goal
-      let mut items := goals.map fun (vars, goal) =>
-        (canonicalizeGoal vars goal, collapseWs goal)
-      -- A qualified bridge is already a closed signature. In particular, do
-      -- not treat its global identifiers as variables from the failed goal.
-      for failure in rec.transferFailures do
-        for sig in failure.missingBridges do
-          items := items.push (sig, sig)
-      let mut seenForDecl : Std.HashSet String := {}
+      let goals := candidatesFor rec
+      let remaining := (goals.filter (·.source != "parametric")).map fun g => collapseWs g.rawGoal
       let label := s!"{rep.module}:{rec.name}@{rec.line}"
-      for (sig, rawGoal) in items do
-        if seenForDecl.contains sig then continue
-        seenForDecl := seenForDecl.insert sig
+      for g in goals do
+        let rel := g.source == "parametric"
+        let rawGoal := if rel then g.rawGoal else collapseWs g.rawGoal
+        let sig := if rel then rawGoal else canonicalizeGoal g.locals rawGoal
+        let key := (sig, g.screen.verdict)
         let detail : WaitingDecl := {
+          toBridgeEvidence := evidence g
           module := rep.module, name := rec.name, line := rec.line, status := rec.status.label
           rawGoal, transferFailures := rec.transferFailures, remaining_goals := remaining
           detail := "\n".intercalate (rec.errors.map (·.text)).toList
-          repair_proposal := if sig.startsWith "@[parametric]" then some sig else none
-          failure_scope := if sig.startsWith "@[parametric]" then "local" else "uncertain"
+          repair_proposal := if rel then some sig else none
+          failure_scope := if rel then "local" else "uncertain"
         }
-        let exampleGoal := if sig.startsWith "⊢" then s!"⊢ {rawGoal}" else rawGoal
-        let (ex, labels, details) := bySig.getD sig (exampleGoal, #[], #[])
-        if !labels.contains label then
-          bySig := bySig.insert sig (ex, labels.push label, details.push detail)
+        let c := bySig.getD key {
+          rank := 0, signature := sig, kind := if rel then "parametric" else "goal"
+          exampleGoal := if rel then rawGoal else s!"⊢ {rawGoal}"
+          count := 0, waiting := #[], details := #[], toBridgeEvidence := evidence g
+        }
+        if c.waiting.contains label then continue
+        bySig := bySig.insert key { c with
+          count := c.count + 1
+          waiting := c.waiting.push label, details := c.details.push detail }
 
-  let mut rawClusters : Array GoalCluster := #[]
-  for (sig, (ex, blks, dets)) in bySig.toList do
-    rawClusters := rawClusters.push {
-      rank := 0
-      kind := if sig.startsWith "@[parametric]" then "parametric" else "goal"
-      signature := sig
-      exampleGoal := ex
-      count := blks.size
-      waiting := blks
-      details := dets
-    }
-
-  let sorted := rawClusters.qsort fun a b =>
-    if a.count != b.count then a.count > b.count
+  let sorted := bySig.toArray.qsort fun (ka, a) (kb, b) =>
+    if (a.bridge_verdict == .falsified) != (b.bridge_verdict == .falsified) then
+      a.bridge_verdict == .falsified
+    else if a.count != b.count then a.count > b.count
     else if a.kind != b.kind then a.kind == "parametric"
-    else a.signature < b.signature
+    else if ka.1 != kb.1 then ka.1 < kb.1 else compare ka.2 kb.2 == .lt
+  return sorted.mapIdx fun i (_, c) =>
+    let rank := i + 1
+    let stmt := fun (t : String) => s!"lemma missing_bridge_{rank} : {t}"
+    let details := c.details.map fun d =>
+      { d with closed_bridge_stmt := d.closed_bridge_stmt.map stmt }
+    { c with rank, details, closed_bridge_stmt := c.closed_bridge_stmt.map stmt }
 
-  let mut ranked : Array GoalCluster := #[]
-  for h : i in [:sorted.size] do
-    ranked := ranked.push { sorted[i] with rank := i + 1 }
-  return ranked
+private def verdictText (c : GoalCluster) : String :=
+  match c.bridge_verdict with
+  | .falsified => s!"**P0 FALSIFIED** `{c.counterexample.getD ""}` (kernel checked)"
+  | .plausible => s!"PLAUSIBLE ({c.tested_witnesses} witnesses)"
+  | .vacuous_sample => "VACUOUS_SAMPLE (no valid witnesses)"
+  | .non_executable => "NON_EXECUTABLE"
 
-/-- Render the Ranked Missing-Bridge-Lemma Cluster Table for `census.md`. -/
+/-- The refutation and its exact scope precede even the sensitivity summary. -/
+def falsifiedToMarkdown (clusters : Array GoalCluster) : String := Id.run do
+  let failed := clusters.filter (·.bridge_verdict == .falsified)
+  if failed.isEmpty then return ""
+  let mut md := "## P0 — FALSIFIED bridges\n\nCheck the changed definitions and assumptions before attempting these proofs.\n\n"
+  for c in failed do
+    md := md ++ s!"- {verdictText c} for `missing_bridge_{c.rank}` in {", ".intercalate c.waiting.toList}\n"
+  return md ++ "\n"
+
+/-- Keep copyable statements outside Markdown tables to preserve syntax such as `|`. -/
 def clustersToMarkdown (clusters : Array GoalCluster) : String := Id.run do
   if clusters.isEmpty then return ""
   let mut md := "## Missing-Bridge-Lemma Clusters\n\n"
-  md := md ++ "| Rank | Waiting | Canonical Goal Signature | Waiting Declarations |\n"
-  md := md ++ "|---:|---:|---|---|\n"
+  md := md ++ "| Rank | Waiting | Bridge Pre-Screen Verdict | Canonical Goal Signature | Waiting Declarations |\n"
+  md := md ++ "|---:|---:|---|---|---|\n"
+  let escape := fun (s : String) => (s.replace "\n" " ").replace "|" "\\|"
   for c in clusters do
-    let sigEsc := (c.signature.replace "\n" " ").replace "|" "\\|"
     let waiting := ", ".intercalate (c.waiting.toList.map fun b => s!"`{b}`")
-    md := md ++ s!"| {c.rank} | {c.count} | `{sigEsc}` | {waiting} |\n"
-  md := md ++ "\n"
+    md := md ++ s!"| {c.rank} | {c.count} | {escape (verdictText c)} | `{escape c.signature}` | {waiting} |\n"
+  md := md ++ "\nSampling cannot prove a bridge. Each statement uses the first waiting declaration's assumptions.\n\n"
+  let mut core := ""
+  for c in clusters do
+    if let some stmt := c.closed_bridge_stmt then
+      md := md ++ s!"```lean\n{stmt}\n```\n\n"
+      core := core ++ "theorem " ++ (stmt.drop 6).copy ++ "\n"
+    if let some why := c.screen_reason then
+      md := md ++ s!"Cluster {c.rank} could not be screened ({why}).\n\n"
+  if !core.isEmpty then
+    md := md ++ "<details><summary>Lean core signatures</summary>\n\n```lean\n" ++ core ++ "```\n\n</details>\n\n"
   return md
 
 end Transport

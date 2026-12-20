@@ -1,4 +1,4 @@
-# lean-transport v0.3
+# lean-transport v0.4
 
 `transport` follows a change through a Lean 4 project. It can repair proofs, show which theorems
 still compile after a specification changes, and group failures that need the same bridge lemma.
@@ -335,6 +335,33 @@ and are heuristic. Parametric clusters group the exact qualified `@[parametric]`
 reported by the synthesizer. Their details include the attempted tactic, diagnostic, remaining
 goals and proposed signature. Duplicate attempts by one declaration count once. The tool
 does not add placeholder proofs for these obligations.
+
+### Checking a missing bridge
+
+The worker recovers typed goals from tactic snapshots. For a term proof it can
+temporarily substitute `by skip` to recover the expected type. It closes the
+target over its assumptions and their dependencies, expanding local definitions.
+The screener reuses results for alpha-equivalent closed propositions within one
+run. A changed hypothesis gets a separate check even if the targets print alike.
+
+| `bridge_verdict` | Interpretation |
+|---|---|
+| `falsified` | Lean's kernel checked a proof of the negated bridge. Inspect the P0 witness before attempting a repair. |
+| `plausible` | At least one assignment satisfied all assumptions and the target held on the tested samples. This is not a proof. |
+| `vacuous_sample` | No sampled assignment satisfied the assumptions. This does not establish inconsistency. |
+| `non_executable` | A type, proposition or reduction was unsupported or exceeded the budget. See `screen_reason`. |
+
+The Markdown report starts with any falsified bridges. In JSON, inspect
+`counterexample`, `refutation_checked`, `tested_witnesses` and `closed_bridge_stmt`
+on a cluster or its individual `details`. The representative statement uses the
+first waiting declaration's assumptions. Check each detail before reusing it.
+A diagnostic without a recoverable proposition has a null statement. Use
+`theorem` for `lemma` in projects with only Lean core syntax.
+
+For example, replacing a list with its deduplicated form can invalidate
+`∀ xs : List Nat, xs.eraseDups.length = xs.length`. The witness `xs := [0, 0]`
+exhibits the loss of one element. The library entry point is
+`Transport.BridgeFalsify.screenBridge`, which accepts a closed `Lean.Expr` in `MetaM`.
 
 ## Build and test
 

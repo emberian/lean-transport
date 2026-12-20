@@ -74,7 +74,7 @@ structure Out where
 /-- Parse and elaborate the command at `ps.pos` of `ictx` from state `cs` (messages cleared). -/
 def elabOne (ictx : Parser.InputContext) (ps : Parser.ModuleParserState) (cs : Command.State) :
     IO Out := do
-  let cs := { cs with messages := {} }
+  let cs := { cs with messages := {}, infoState := { enabled := cs.infoState.enabled } }
   let scope := cs.scopes.head!
   let pmctx : Parser.ParserModuleContext :=
     { env := cs.env, options := scope.opts, currNamespace := scope.currNamespace,
@@ -417,36 +417,179 @@ private def checkCandidateRatchet (cfg : Cfg) (base : BaseRatchet) (declLabel : 
           return statement u s!"mutated kernel statement type of `{u}` ({old} -> {new})"
   return none
 
-/-- When a `broken` or `residual` command's raw diagnostic messages do not include a `⊢` goal block
-(for example `` `simp` made no progress `` or an `unknown identifier` on a middle tactic step),
-probe `done` at the failing tactic site to capture Lean's exact `unsolved goals` state for clustering. -/
-def probeUnsolvedGoals (src fileName : String) (fm : FileMap)
-    (ps : Parser.ModuleParserState) (pre : Command.State)
-    (stx : Syntax) (errMsgs : Array Message) (diags : Array Diag) :
-    IO (Array String) := do
-  if diags.any (fun d => mentions d.text "⊢") then return #[]
-  let inner := innerCmd stx
-  if inner.getKind != ``Lean.Parser.Command.declaration then return #[]
-  let bodies := collectProofBodies inner[1]
-  let errPos? := errMsgs[0]?.map fun m => fm.ofPosition m.pos
-  for body in bodies do
+/-! ### Capture residual goals before Lean discards the metavariable context -/
+
+private structure ScreenCache where
+  localResults : IO.Ref (Std.HashMap Expr BridgeFalsify.Result)
+  directory : Option System.FilePath
+
+/-- A per-run directory shared by parallel workers. Strip binder names, but
+compare the full expression and defining modules, including implicit arguments
+and antecedents. A short hash alone is never evidence for a refutation. -/
+private def screenKey (prop : Expr) : MetaM String := do
+  let env ← getEnv
+  let shape ← Core.transform prop (post := fun e => return .done <| match e with
+    | .forallE _ t b bi => .forallE .anonymous t b bi
+    | .lam _ t b bi => .lam .anonymous t b bi
+    | .mdata _ b => b
+    | _ => e)
+  let modules := shape.getUsedConstants.map fun n =>
+    match env.getModuleIdxFor? n with
+    | some i => env.header.moduleNames[i.toNat]!
+    | none => env.mainModule
+  return reprStr (modules, shape)
+
+private def screenOnce (cache : ScreenCache) (prop : Expr) : MetaM BridgeFalsify.Result := do
+  if let some r := (← cache.localResults.get)[prop]? then return ← r.rebind prop
+  let r ← if let some dir := cache.directory then do
+      let key ← screenKey prop
+      let path := dir / toString (hash key)
+      let h ← IO.FS.Handle.mk (path.addExtension "lock") .append
+      h.lock
+      try
+        if ← path.pathExists then
+          let saved ← IO.FS.readFile path
+          if let .ok (k, r) := Json.parse saved >>= (fromJson? (α := String × BridgeFalsify.Result)) then
+            if key == k then pure (← r.rebind prop) else BridgeFalsify.screenBridge prop
+          else throwError "malformed bridge cache entry"
+        else
+          let r ← BridgeFalsify.screenBridge prop
+          IO.FS.writeFile path (toJson (key, r)).compress
+          pure r
+      finally h.unlock
+    else BridgeFalsify.screenBridge prop
+  cache.localResults.modify (·.insert prop r)
+  return r
+
+private def screenGoal (cache : ScreenCache) (id : MVarId) (source : String) : MetaM BridgeGoal :=
+  id.withContext do
+    let goal ← instantiateMVars (← id.getType)
+    let rawGoal := (← Meta.ppExpr goal).pretty 100000
+    let locals ← (← getLCtx).getFVars.mapM fun x => do return (← Meta.ppExpr x).pretty
+    let row : BridgeGoal := { source, rawGoal, locals }
+    try
+      let prop ← BridgeFalsify.closeGoal id
+      Meta.withLCtx {} #[] <| withOptions (fun o =>
+          ((o.setBool `pp.fullNames true).setBool `pp.fieldNotation false).setBool `pp.piBinderTypes true) do
+        let closedType := (← Meta.ppExpr prop).pretty 100000
+        let screen ← screenOnce cache prop
+        return { row with closedType := some closedType, screen }
+    catch e =>
+      return { row with screen := { reason := some (← e.toMessageData.toString) } }
+
+/-- Use the goal IDs in structured diagnostics to select the relevant tactic
+snapshots, including tactics such as `done` that clear their goal list. -/
+private partial def diagnosticIds : MessageData → Array MVarId
+  | .ofGoal id => #[id]
+  | .withContext _ d | .withNamingContext _ d | .nest _ d | .group d | .tagged _ d
+  | .ofOriginatingSyntax _ d | .ofWidget _ d => diagnosticIds d
+  | .compose a b => diagnosticIds a ++ diagnosticIds b
+  | _ => #[]
+
+private structure Snapshot where
+  ctx : ContextInfo
+  goal : MVarId
+  source : String
+
+private def tacticSnapshots (o : Out) (fm : FileMap) : Array Snapshot := Id.run do
+  let errors := errorsOf o.msgs
+  let ids := errors.flatMap fun m => diagnosticIds m.data
+  let mut out := #[]
+  let mut steps : Array (ContextInfo × TacticInfo) := #[]
+  for tree in o.trees do
+    steps := tree.foldInfo (fun ctx info acc =>
+      if let .ofTacticInfo ti := info then acc.push (ctx, ti) else acc) steps
+  -- The enclosing command may already have assigned recovery terms. Use
+  -- the before/after context paired with the corresponding tactic state.
+  for (ctx, ti) in steps do
+    for (gs, mctx, source) in [(ti.goalsAfter, ti.mctxAfter, "goalsAfter"),
+                               (ti.goalsBefore, ti.mctxBefore, "goalsBefore")] do
+      for id in gs do
+        if out.any (·.goal == id) || mctx.eAssignment.contains id then continue
+        if ids.contains id || (ti.stx.getKind == ``Lean.Parser.Term.byTactic &&
+            source == "goalsAfter" && ids.isEmpty) then
+          out := out.push ⟨{ctx with mctx}, id, source⟩
+  -- No goal block (e.g. unknown identifier). Recover the focused goal
+  -- immediately before the smallest tactic enclosing that error.
+  for err in errors do
+    if !(diagnosticIds err.data).isEmpty then continue
+    let ep := fm.ofPosition err.pos
+    let mut best := none
+    let mut width := none
+    for (ctx, ti) in steps do
+      let some (b, e) := rangeOf ti.stx | continue
+      unless spanContains b e ep do continue
+      let some id := ti.goalsBefore.head? | continue
+      if width.any (· < spanLen b e) then continue
+      width := some (spanLen b e)
+      best := some { ctx := {ctx with mctx := ti.mctxBefore}, goal := id, source := "goalsBefore" : Snapshot }
+    if let some s := best then
+      if !out.any (·.goal == s.goal) then out := out.push s
+  return out
+
+private def readSnapshots (cache : ScreenCache) (o : Out) (fm : FileMap) (probe := false) :
+    IO (Array BridgeGoal) := do
+  let mut rows := #[]
+  for s in tacticSnapshots o fm do
+    try
+      let row ← s.ctx.runMetaM {} do
+        screenGoal cache s.goal (if probe then "probe" else s.source)
+      rows := rows.push row
+    catch e =>
+      IO.eprintln s!"transport: could not read goal {s.goal.name}: {e}"
+  return rows
+
+/-- In a failed term proof, a temporary `by skip` reconstructs the expected
+type using Lean's own elaborator. Probes never alter the worker state. -/
+private def captureGoals (cache : ScreenCache) (src fileName : String) (fm : FileMap)
+    (ps : Parser.ModuleParserState) (pre : Command.State) (o : Out) :
+    IO (Array String × Array BridgeGoal) := do
+  let rows ← readSnapshots cache o fm
+  if !rows.isEmpty then return (#[], rows)
+  let inner := innerCmd o.stx
+  if inner.getKind != ``Lean.Parser.Command.declaration then return (#[], #[])
+  let errors := errorsOf o.msgs
+  for body in collectProofBodies inner[1] do
     let some (bb, be) := rangeOf body | continue
-    if let some ep := errPos? then
-      if !spanContains bb be ep then continue
-      if kindTail body.getKind == "byTactic" then
-        if let some (step, _) := findInnermostTacticStep? body ep then
-          if let some (sb, _) := rangeOf step then
-            let probeTxt := splice src sb be "done"
-            let oP ← elabOne (Parser.mkInputContext probeTxt fileName) ps pre
-            let pDiags ← diagsOf (errorsOf oP.msgs)
-            let gs := (pDiags.map (·.text)).filter (mentions · "⊢")
-            if !gs.isEmpty then return gs
-    let probeWhole := splice src bb be "by done"
-    let oW ← elabOne (Parser.mkInputContext probeWhole fileName) ps pre
-    let wDiags ← diagsOf (errorsOf oW.msgs)
-    let gs := (wDiags.map (·.text)).filter (mentions · "⊢")
-    if !gs.isEmpty then return gs
-  return #[]
+    let some err := errors.find? (fun m => spanContains bb be (fm.ofPosition m.pos)) | continue
+    let ep := fm.ofPosition err.pos
+    let mut probes := #[]
+    if kindTail body.getKind == "byTactic" then
+      if let some (step, _) := findInnermostTacticStep? body ep then
+        if let some (sb, _) := rangeOf step then probes := probes.push (splice src sb be "skip")
+    probes := probes.push (splice src bb be "by skip")
+    for text in probes do
+      let ictx := Parser.mkInputContext text fileName
+      let trial ← elabOne ictx ps pre
+      let ds ← diagsOf (errorsOf trial.msgs)
+      let gs := (ds.map (·.text)).filter (mentions · "⊢")
+      let captured ← readSnapshots cache trial ictx.fileMap true
+      if !captured.isEmpty || !gs.isEmpty then return (gs, captured)
+  return (#[], #[])
+
+/-- Relational failures carry a qualified signature instead of a tactic
+goal. Elaborate that exact type in the same environment as the failed attempt. -/
+private def captureRelational (cache : ScreenCache) (cs : Command.State) (fm : FileMap)
+    (signature : String) : IO BridgeGoal := do
+  let row : BridgeGoal := { source := "parametric", rawGoal := signature }
+  let type := " : ".intercalate (signature.splitOn " : ").tail
+  let scope := cs.scopes.head!
+  let ctx : ContextInfo := {
+    env := cs.env, fileMap := fm, ngen := cs.ngen,
+    options := scope.opts, currNamespace := scope.currNamespace, openDecls := scope.openDecls }
+  try
+    let .ok stx := Parser.runParserCategory cs.env `term type
+      | return { row with screen := { reason := some "invalid relational signature" } }
+    ctx.runMetaM {} do
+      let prop ← Term.TermElabM.run' do
+        let p ← Term.elabType stx
+        Term.synthesizeSyntheticMVarsNoPostponing
+        instantiateMVars p
+      if prop.hasMVar || prop.hasFVar || prop.hasSorry then
+        throwError "incomplete relational bridge"
+      return { row with closedType := some type, screen := ← screenOnce cache prop }
+  catch e =>
+    return { row with screen := { reason := some e.toString } }
 
 structure St where
   text : String
@@ -454,6 +597,7 @@ structure St where
   ps : Parser.ModuleParserState
   cs : Command.State
   base : IO BaseRatchet
+  screens : ScreenCache
   records : Array Record := #[]
   patched : Bool := false
   /-- Byte offsets of `transport:gen` markers already regenerated. -/
@@ -537,8 +681,8 @@ partial def loop (cfg : Cfg) (st : St) : IO St := do
     return ← loop cfg { st with ps := o.ps, cs := o.cs, records, prevTail := tailOf o.stx o.ps }
   let diags ← diagsOf errs
   if !cfg.repair then
-    let goals ← probeUnsolvedGoals st.text st.ictx.fileName fm st.ps pre o.stx errs diags
-    let r : Record := { name := name, kind := kind, line := line, endLine := endLine, status := .broken, errors := diags, goals := goals }
+    let (goals, bridgeGoals) ← captureGoals st.screens st.text st.ictx.fileName fm st.ps pre o
+    let r : Record := { name := name, kind := kind, line := line, endLine := endLine, status := .broken, errors := diags, goals, bridgeGoals }
     return ← loop cfg { st with ps := o.ps, cs := o.cs, records := st.records.push r, prevTail := tailOf o.stx o.ps }
   -- Phase 1 edits are speculative until the entire command passes the ratchet.
   let mut text := st.text
@@ -592,9 +736,12 @@ partial def loop (cfg : Cfg) (st : St) : IO St := do
       return ← loop cfg { st with
         text := text', ictx := ictx', ps := o'.ps, cs := o'.cs,
         records := st.records.push r, patched := true, prevTail := tailOf o'.stx o'.ps }
-  let goals ← probeUnsolvedGoals st.text st.ictx.fileName fm st.ps pre o.stx errs diags
+  let (goals, bridgeGoals) ← captureGoals st.screens st.text st.ictx.fileName fm st.ps pre o
+  let sigs := (transferFailures.flatMap (·.missingBridges)).toList.eraseDups
+  let relational ← sigs.mapM (captureRelational st.screens pre fm)
   let r : Record := {
     name, kind, line, endLine, status := .residual, errors := diags, goals, transferFailures
+    bridgeGoals := bridgeGoals ++ relational.toArray
     ratchetFindings := findings, ratchetRejections := rejections
   }
   loop cfg { st with ps := o.ps, cs := o.cs, records := st.records.push r, prevTail := tailOf o.stx o.ps }
@@ -634,8 +781,12 @@ def runModule (cfg : Cfg) (mod : Name) (file : System.FilePath) (olean? patched?
     return { rep with headerError := some (String.intercalate "\n" (ds.map (·.text)).toList) }
 
   let cs := Command.mkState env {} opts
-  let cs := { cs with infoState := { enabled := cfg.repair && !cfg.isos.isEmpty } }
-  let st ← loop cfg { text, ictx, ps, cs, base := baseRatchet, prevTail := (header.raw.getTailPos? true).getD 0 }
+  let cs := { cs with infoState := { enabled := true } }
+  let screens : ScreenCache := {
+    localResults := ← IO.mkRef {}
+    directory := (← IO.getEnv "TRANSPORT_SCREEN_CACHE").map System.FilePath.mk
+  }
+  let st ← loop cfg { text, ictx, ps, cs, screens, base := baseRatchet, prevTail := (header.raw.getTailPos? true).getD 0 }
   rep := { rep with records := st.records, patched := st.patched }
   if let some p := olean? then
     for cp in companionPaths p do removeIfPresent cp
