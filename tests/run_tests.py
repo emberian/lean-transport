@@ -517,6 +517,12 @@ end Fixture.Bridges"""))
     run_cmd(["lake", "env", "lean", str(param_test)], cwd=REPO_ROOT, expect_rc=0)
     print("      PASS: `tests/ParametricityTest.lean` verified.")
 
+    print("[extra] Checking equational unification, search and one-sided transfer...")
+    checked = run_cmd(["lake", "env", "lean", "tests/EUnifAndTransferTest.lean"], cwd=REPO_ROOT)
+    assert "[OK] Transfer and search axioms" in checked.stdout, checked.stdout
+    assert "sorryAx" not in checked.stdout and "uses `sorry`" not in checked.stdout
+    print("      PASS: proof search and transfer verified.")
+
     print("\nALL 10 END-TO-END TRANSPORT SUITES PASSED!")
     return 0
 
