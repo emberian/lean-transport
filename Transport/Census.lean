@@ -52,6 +52,7 @@ def removeIfPresent (p : System.FilePath) : IO Unit := do
 
 structure Edit where
   strategy : String
+  trustTier : String := "tactic"
   old : String
   new : String
   deriving ToJson, FromJson, Inhabited
@@ -77,6 +78,8 @@ structure Record where
   line : Nat
   endLine : Nat
   status : Status
+  /-- Only a successful relational transfer earns "certified". -/
+  trustTier : String := "none"
   errors : Array Diag := #[]
   edits : Array Edit := #[]
   goals : Array String := #[]

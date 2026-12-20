@@ -1,7 +1,7 @@
 import Transport.Census
 import Transport.Cone
 import Transport.Parametricity
-import Transport.Text
+import Transport.IsoRepair
 
 /-!
 # The worker: re-elaborate one module, command by command, repairing as it goes
@@ -69,6 +69,7 @@ structure Out where
   ps : Parser.ModuleParserState
   cs : Command.State
   msgs : Array Message
+  trees : Array InfoTree
 
 /-- Parse and elaborate the command at `ps.pos` of `ictx` from state `cs` (messages cleared). -/
 def elabOne (ictx : Parser.InputContext) (ps : Parser.ModuleParserState) (cs : Command.State) :
@@ -86,7 +87,10 @@ def elabOne (ictx : Parser.InputContext) (ps : Parser.ModuleParserState) (cs : C
   match (← EIO.toIO' <| ((Command.elabCommandTopLevel stx).run ctx).run cs) with
   | .error e =>
     throw <| IO.userError s!"transport: internal error elaborating command: {← e.toMessageData.toString}"
-  | .ok ((), cs') => return { stx, ps := ps', cs := cs', msgs := cs'.messages.toArray }
+  | .ok ((), cs') =>
+    let trees := if cs'.infoState.enabled && cs'.messages.hasErrors then
+      cs'.infoState.substituteLazy.get.trees.toArray else #[]
+    return { stx, ps := ps', cs := cs', msgs := cs'.messages.toArray, trees }
 
 def errorsOf (msgs : Array Message) : Array Message := msgs.filter (·.severity == .error)
 
@@ -123,7 +127,7 @@ structure Cand where
   b : String.Pos.Raw
   e : String.Pos.Raw
   new : String
-  transfer : Bool := false
+  trustTier : String := "tactic"
 
 def guardMsgsMarker := "does not match generated message:\n\n"
 
@@ -157,12 +161,11 @@ private def dedupCands (src : String) (cb ce : String.Pos.Raw) (cs : Array Cand)
       preserving surrounding `intro`/`rcases`/`have`/`induction` proof structure;
    c. `append-closer` and whole-container reproofs as fallback. -/
 def candidates (cfg : Cfg) (src : String) (fm : FileMap) (cs : Command.State) (stx : Syntax)
-    (errMsgs : Array Message) (errs : Array String) : IO (Array Cand) := do
+    (errMsgs : Array Message) (errs : Array String) (trees : Array InfoTree) : IO (Array Cand) := do
   let mut out : Array Cand := #[]
   let inner := innerCmd stx
   let some (cb, ce) := rangeOf stx | return out
   let errPos? : Option String.Pos.Raw := errMsgs[0]?.map fun m => fm.ofPosition m.pos
-  let errBlob := String.intercalate "\n" errs.toList
 
   -- 1. `#guard a == lit` / `#guard a = lit`: re-type the literal to what `a` now evaluates to
   if kindTail inner.getKind == "guardCmd" then
@@ -226,26 +229,16 @@ def candidates (cfg : Cfg) (src : String) (fm : FileMap) (cs : Command.State) (s
       let relList := ", ".intercalate (cfg.rels.toList.map (·.relName))
       let transfers := if cfg.rels.isEmpty then #[] else cfg.lemmas.map fun lem =>
         (s!"parametric:{relList}<-{lem}", s!"transport_parametric [{relList}] using {lem}")
+      -- (a) Match actual and expected types in the failed command's local contexts.
+      if !cfg.isos.isEmpty then
+        let positions := errMsgs.map fun m => fm.ofPosition m.pos
+        for site in ← isoRepairs cfg.isos src trees positions do
+          if allBodies.any (fun body => (rangeOf body).any fun (b, e) => b ≤ site.b && site.e ≤ e) then
+            out := out.push { strategy := site.strategy, status := .repaired,
+                              b := site.b, e := site.e, new := site.new }
       for body in targetBodies do
         let some (bb, be) := rangeOf body | continue
         let orig := slice src bb be
-
-        -- (a) Targeted `--iso` subterm coercion / projection right at `errPos` inside `body`
-        if !cfg.isos.isEmpty then
-          if let some ep := errPos? then
-            if spanContains bb be ep then
-              if let some sub := findInnermostTermAt? body ep then
-                if let some (tb, te) := rangeOf sub then
-                  let subTxt := slice src tb te
-                  for iso in cfg.isos do
-                    let preferProj := mentions errBlob iso.newType && mentions errBlob iso.oldType &&
-                      (errBlob.splitOn iso.newType)[0]!.length < (errBlob.splitOn iso.oldType)[0]!.length
-                    if preferProj then
-                      out := out.push { strategy := s!"iso-proj:{iso.proj}", status := .repaired, b := tb, e := te, new := s!"({iso.proj} ({subTxt}))" }
-                      out := out.push { strategy := s!"iso-embed:{iso.embed}", status := .repaired, b := tb, e := te, new := s!"({iso.embed} ({subTxt}))" }
-                    else
-                      out := out.push { strategy := s!"iso-embed:{iso.embed}", status := .repaired, b := tb, e := te, new := s!"({iso.embed} ({subTxt}))" }
-                      out := out.push { strategy := s!"iso-proj:{iso.proj}", status := .repaired, b := tb, e := te, new := s!"({iso.proj} ({subTxt}))" }
 
         -- (b) Surgical sub-tactic error-span repair (BEFORE whole-body replacement!)
         if let some ep := errPos? then
@@ -277,7 +270,7 @@ def candidates (cfg : Cfg) (src : String) (fm : FileMap) (cs : Command.State) (s
                 for (strategy, tac) in transfers do
                   out := out.push {
                     strategy := s!"surgical:{strategy}", status := .repaired,
-                    b := sb, e := se, new := tac, transfer := true }
+                    b := sb, e := se, new := tac, trustTier := "certified" }
 
                 let mut stepTacs : Array (String × String) :=
                   #[("simp", s!"simp{ls}"),
@@ -303,7 +296,7 @@ def candidates (cfg : Cfg) (src : String) (fm : FileMap) (cs : Command.State) (s
         for (strategy, tac) in transfers do
           out := out.push {
             strategy := s!"reprove:{strategy}", status := .repaired,
-            b := bb, e := be, new := "by " ++ tac, transfer := true }
+            b := bb, e := be, new := "by " ++ tac, trustTier := "certified" }
         if kindTail body.getKind == "byTactic" then
           if let some (tb, _) := rangeOf body[1] then
             let col := (fm.toPosition tb).column
@@ -528,7 +521,7 @@ partial def loop (cfg : Cfg) (st : St) : IO St := do
         let text' := splice st.text rb re gen
         let ictx' := Parser.mkInputContext text' st.ictx.fileName
         let e : Edit := { strategy := s!"regenerate[{term}]", old := old, new := gen }
-        let r : Record := { name := s!"gen@{line}", kind := "transport-gen", line := line, endLine := line, status := .rewritten, edits := #[e] }
+        let r : Record := { name := s!"gen@{line}", kind := "transport-gen", line := line, endLine := line, status := .rewritten, trustTier := e.trustTier, edits := #[e] }
         return ← loop cfg { st with text := text', ictx := ictx', ps := { st.ps with pos := rb }, records := st.records.push r, genDone := st.genDone.push moff, patched := true }
   let o ← elabOne st.ictx st.ps pre
   if Parser.isTerminalCommand o.stx then return { st with cs := o.cs, ps := o.ps }
@@ -563,7 +556,7 @@ partial def loop (cfg : Cfg) (st : St) : IO St := do
         findings := findings.push f
         rejections := rejections.push s!"{e.strategy}: {f.detail}"
       | none =>
-        let r : Record := { name, kind, line, endLine, status := .rewritten, errors := diags, edits := #[e] }
+        let r : Record := { name, kind, line, endLine, status := .rewritten, trustTier := e.trustTier, errors := diags, edits := #[e] }
         return ← loop cfg { st with
           text := t', ictx := ictx', ps := o'.ps, cs := o'.cs,
           records := st.records.push r, patched := true, prevTail := tailOf o'.stx o'.ps }
@@ -573,7 +566,7 @@ partial def loop (cfg : Cfg) (st : St) : IO St := do
   -- first body loses nested failures and may even ask for a different bridge.
   let curErrs := errorsOf cur.msgs
   let curDiags ← diagsOf curErrs
-  let cands ← candidates cfg text ictx.fileMap pre cur.stx curErrs (curDiags.map (·.text))
+  let cands ← candidates cfg text ictx.fileMap pre cur.stx curErrs (curDiags.map (·.text)) cur.trees
   let mut transferFailures := #[]
   for c in cands do
     let text' := splice text c.b c.e c.new
@@ -581,7 +574,7 @@ partial def loop (cfg : Cfg) (st : St) : IO St := do
     let o' ← elabOne ictx' st.ps pre
     let failed := errorsOf o'.msgs
     if !failed.isEmpty then
-      if c.transfer then
+      if c.trustTier == "certified" then
         let missingBridges := failed.flatMap fun m => Parametricity.bridgeSignatures m.data
         let detail := "\n".intercalate (← failed.mapM (·.data.toString)).toList
         transferFailures := transferFailures.push { tactic := c.new, detail, missingBridges : TransferFailure }
@@ -591,9 +584,9 @@ partial def loop (cfg : Cfg) (st : St) : IO St := do
       unless findings.contains f do findings := findings.push f
       rejections := rejections.push s!"{c.strategy}: {f.detail}"
     | none =>
-      let edit : Edit := { strategy := c.strategy, old := slice text c.b c.e, new := c.new }
+      let edit : Edit := { strategy := c.strategy, trustTier := c.trustTier, old := slice text c.b c.e, new := c.new }
       let r : Record := {
-        name, kind, line, endLine, status := c.status, errors := diags, edits := edits.push edit
+        name, kind, line, endLine, status := c.status, trustTier := c.trustTier, errors := diags, edits := edits.push edit
         ratchetFindings := findings, ratchetRejections := rejections
       }
       return ← loop cfg { st with
@@ -641,7 +634,7 @@ def runModule (cfg : Cfg) (mod : Name) (file : System.FilePath) (olean? patched?
     return { rep with headerError := some (String.intercalate "\n" (ds.map (·.text)).toList) }
 
   let cs := Command.mkState env {} opts
-  let cs := { cs with infoState := { enabled := false } }
+  let cs := { cs with infoState := { enabled := cfg.repair && !cfg.isos.isEmpty } }
   let st ← loop cfg { text, ictx, ps, cs, base := baseRatchet, prevTail := (header.raw.getTailPos? true).getD 0 }
   rep := { rep with records := st.records, patched := st.patched }
   if let some p := olean? then
