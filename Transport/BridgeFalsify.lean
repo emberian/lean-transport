@@ -321,8 +321,8 @@ private def search (prop : Expr) (deadline : Nat) : MetaM Result := do
 
 /-- Sample a closed proposition in isolation. Use a wall-clock cut-off between
 samples and a heartbeat ceiling inside reduction, leaving time for the kernel. -/
-def screenBridge (prop : Expr) : MetaM Result := withoutModifyingState do
-  let deadline := (← IO.monoMsNow) + 55
+def screenBridge (prop : Expr) (budgetMs : Nat := 55) : MetaM Result := withoutModifyingState do
+  let deadline := (← IO.monoMsNow) + budgetMs
   tryCatchRuntimeEx (withLCtx {} #[] <| withCurrHeartbeats <|
     withTheReader Core.Context (fun c => { c with maxHeartbeats := 650000 }) do
       unless ground prop && !prop.hasLevelParam && (← isProp prop) do

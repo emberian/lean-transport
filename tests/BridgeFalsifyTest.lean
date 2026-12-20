@@ -4,12 +4,16 @@ open Lean Meta Elab Transport.BridgeFalsify
 
 namespace TestBridge
 
+-- Test verdicts independently of scheduling delays on busy builders.
+-- The worker keeps its interactive deadline and the same reduction limits.
+private def testBudgetMs : Nat := 2000
+
 elab "#screen " expected:ident witness:(str)? " => " p:term : command =>
   Command.liftTermElabM do
     let e ← Term.elabType p
     Term.synthesizeSyntheticMVarsNoPostponing
     let prop ← instantiateMVars e
-    let r ← screenBridge prop
+    let r ← screenBridge prop (budgetMs := testBudgetMs)
     let actual := (toJson r.verdict).getStr?.toOption
     unless actual == some expected.getId.toString do
       throwError "unexpected verdict on {prop}\n{repr r}"
@@ -76,6 +80,13 @@ opaque predicate : Nat → Prop := fun n => n = 42
 #screen non_executable => ∀ x : Nat, predicate x
 #screen non_executable => ∀ x : Nat, predicate x → x = 0
 
+run_meta do
+  let closed ← mkEq (mkNatLit 1) (mkNatLit 2)
+  let expired ← screenBridge closed (budgetMs := 0)
+  unless expired.verdict == .non_executable && expired.testedWitnesses == 0 &&
+      expired.reason == some "sampling budget exhausted" do
+    throwError "ignored expired deadline: {repr expired}"
+
 -- Close a real goal with a let dependency, dead data and a proof assumption.
 run_meta do
   let nat := mkConst ``Nat
@@ -88,7 +99,7 @@ run_meta do
           let prop ← closeGoal g.mvarId!
           if prop.hasFVar || prop.hasMVar || prop.getForallArity != 2 then
             throwError "unexpected closure: {prop}"
-          let r ← screenBridge prop
+          let r ← screenBridge prop (budgetMs := testBudgetMs)
           unless r.verdict == .plausible && r.testedWitnesses == 1 do throwError "dropped a hypothesis: {repr r}"
 
 end TestBridge
