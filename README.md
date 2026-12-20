@@ -235,6 +235,13 @@ refinement. The command unfolds helpers marked `@[transport_unfold]`, infers
 the concrete type, then searches `@[autoref_rule 200]` lemmas in descending
 priority followed by `@[parametric]` bridges. It simplifies the executable
 term with proved equalities and registers the resulting theorem as a bridge.
+The command rejects proofs or implementations that depend on `sorryAx` or
+`Classical.choice`. On Lean 4.37.1 the standard range iterator itself depends
+on choice. For choice-free range loops use `open scoped StructuralRange`
+before defining the source. This selects a structurally recursive iterator
+over the same indices. Ordinary range loops still work with `monad_rel` and
+inherit the source's axiom dependencies.
+
 Use `set_option trace.Transport.refinement true` to inspect rule selection.
 The [examples](tests/MonadAndAutorefTest.lean) include an exception-throwing
 loop, a validity guard on an array table and checks for proof dependencies.

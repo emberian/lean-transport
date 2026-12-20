@@ -108,12 +108,90 @@ def otherOp (n : Nat) := 2 * n
 @[autoref_rule 100] theorem slow_good (n : Nat) (_ : n ≥ 0) : slowOp n = goodOp n :=
   (Nat.mul_two n).symm
 
+-- A more specific rule with a false side condition must be rolled back.
+@[autoref_rule 200] theorem impossible (n : Nat) (h : n < n) : slowOp n = otherOp n :=
+  False.elim ((Nat.lt_irrefl n) h)
+
 def algo (n : Nat) := slowOp n
 #autoref efficient from algo
 example : efficient = goodOp := rfl
 
+-- The generated theorem is itself a rule for subsequent synthesis.
+def twice (xs : List Nat) := increment (increment xs)
+#autoref twiceVec from twice via ListArrayRel (@Eq Nat)
+#guard twiceVec #[1, 2] == #[3, 4]
+
+theorem replaceRun : ∀ s, refPass.run s = fastPass.run s := by monad_rel
+
+-- Keep just the undecided pair of values as a local proof obligation.
+structure Twins where
+  f : Nat → Nat
+  g : Nat → Nat
+  agree : ∀ n, f n = g n
+
+opaque twins : Twins := ⟨id, id, fun _ => rfl⟩
+
+theorem leaf : StateTRel Eq IdRel Eq (modify twins.f : StateM Nat Unit) (modify twins.g) := by
+  monad_rel
+  guard_target =ₛ twins.f a = twins.g b
+  subst b
+  exact twins.agree a
+
+def guarded (n : Nat) : EStateM Nat Nat Nat := do
+  let x ← get
+  try
+    if _h : n < x then throw n
+    modifyGet fun s => (x, s + n)
+  catch e =>
+    pure e
+
+theorem guardSim : Rel.arr Eq (EStateMRel Eq Eq Eq) guarded guarded := by monad_rel
+
+def interact : ReaderT Nat Option Nat := do
+  let x ← read
+  let y ← (some 1 : Option Nat)
+  pure (x + y)
+
+theorem readSim : ReaderTRel Eq OptionRel Eq interact interact := by monad_rel
+
+open scoped StructuralRange
+
+def ranged (n : Nat) : StateM Nat Unit := do
+  for x in [1:n:2] do
+    modify (· + x)
+
+#guard ((ranged 10).run 1).2 == 26
+#guard ((ranged 0).run 1).2 == 1
+
+theorem rangeSim : Rel.arr Eq (StateTRel Eq IdRel Eq) ranged ranged := by monad_rel
+
+
+theorem seqSim (x y : Option Nat) (h : OptionRel Eq x y) :
+    OptionRel Eq (Nat.add <$> x <*> x) (Nat.add <$> y <*> y) := by monad_rel
+
+def onlyAcc (xs : Array Nat) : Id Nat := do
+  let mut j := 0
+  for x in xs do
+    j := j + x
+    if j > 20 then break
+  return j
+
+theorem accSim : Rel.arr (ArrayRel Eq) (IdRel Eq) onlyAcc onlyAcc := by monad_rel
+
+#autoref guarded2 from guarded via Rel.arr Eq (EStateMRel Eq Eq Eq)
+#print axioms leaf
+#print axioms guardSim
+#print axioms readSim
+#print axioms rangeSim
+#print axioms seqSim
+#print axioms accSim
+#print axioms guarded_guarded2_rel
+#print axioms twice_twiceVec_rel
+#print axioms replaceRun
 #print axioms list_array_forIn_rel
+#print axioms array_list_forIn_rel
 #print axioms range_forIn_rel
+#print axioms structural_range_law
 #print axioms write_rel
 #print axioms writeVec_ok
 #print axioms noninterference

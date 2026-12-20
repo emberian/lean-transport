@@ -1,7 +1,7 @@
 module
 public import Transport.Parametricity
 public meta import Lean
-import all Init.Data.Range.Basic
+import all Init.Data.Array.Basic
 
 /-! ## Effectful binary parametricity
 
@@ -124,6 +124,9 @@ theorem stateM_eq {x y : StateM S A} (h : StateTRel Eq IdRel Eq x y) : x = y := 
   funext s
   exact Prod.ext (h s s rfl).1 (h s s rfl).2
 
+theorem stateM_run_eq {x y : StateM S A} (s : S) (h : StateTRel Eq IdRel Eq x y) :
+    x.run s = y.run s := congrArg (fun m : StateM S A => m.run s) (stateM_eq h)
+
 /-! State operations share a simulation law across the stack. -/
 class StateOpsRel (L : LiftRel M N) (P : Rel S T) [MonadStateOf S M] [MonadStateOf T N] : Prop where
   get_rel : L P (MonadStateOf.get : M S) (MonadStateOf.get : N T)
@@ -156,6 +159,22 @@ omit [Monad M] [Monad N] [MonadRel M N L] in
     {x : M A} {y : N B} (h : L R x y) :
     ExceptTRel H L R (MonadLift.monadLift x) (MonadLift.monadLift y) :=
   map_rel h (fun _ _ r => ExceptRel.ok r)
+
+/- Automatic do-notation lifting uses the transitive class. Keep separate
+heads for clients that call MonadLift directly. -/
+omit [Monad M] [Monad N] [MonadRel M N L] in
+@[parametric] theorem readerAutoLift_rel {x : M A} {y : N B} (h : L R x y) :
+    ReaderTRel P L R (monadLift x) (monadLift y) := readerLift_rel h
+
+@[parametric] theorem stateAutoLift_rel {x : M A} {y : N B} (h : L R x y) :
+    StateTRel P L R (monadLift x) (monadLift y) := stateLift_rel h
+
+@[parametric] theorem exceptAutoLift_rel [LawfulMonad M] [LawfulMonad N]
+    {x : M A} {y : N B} (h : L R x y) :
+    ExceptTRel H L R (monadLift x) (monadLift y) := exceptLift_rel h
+
+@[parametric] theorem stateTLift_rel {x : M A} {y : N B} (h : L R x y) :
+    StateTRel P L R (StateT.lift x) (StateT.lift y) := stateLift_rel h
 
 section
 variable [MonadStateOf S M] [MonadStateOf T N] [StateOpsRel L P]
@@ -256,11 +275,11 @@ end
 @[parametric] theorem dite_rel {X : Type v} {Y : Type w} {G : Rel X Y}
     {p q : Prop} [Decidable p] [Decidable q] {x : p → X} {x' : ¬p → X}
     {y : q → Y} {y' : ¬q → Y} (hp : p ↔ q)
-    (ht : ∀ h, G (x h) (y (hp.mp h))) (hf : ∀ h, G (x' h) (y' (mt hp.mpr h))) :
+    (ht : ∀ h k, G (x h) (y k)) (hf : ∀ h k, G (x' h) (y' k)) :
     G (dite p x x') (dite q y y') := by
   by_cases h : p
-  · rw [dite_eq_left h, dite_eq_left (hp.mp h)]; exact ht h
-  · rw [dite_eq_right h, dite_eq_right (mt hp.mpr h)]; exact hf h
+  · rw [dite_eq_left h, dite_eq_left (hp.mp h)]; exact ht h _
+  · rw [dite_eq_right h, dite_eq_right (mt hp.mpr h)]; exact hf h _
 
 /-! The accumulator relation is the loop invariant. A break must match a break. -/
 inductive ForInStepRel (R : Rel A B) : Rel (ForInStep A) (ForInStep B) where
@@ -292,14 +311,51 @@ def ListArrayRel (R₀ : Rel A₀ B₀) : Rel (List A₀) (Array B₀) :=
     | done h => exact pure_rel h
     | yield h => exact ih _ _ h
 
+/- The standard conversion theorem uses arithmetic automation with a classical
+dependency on some Lean versions. Count down the remaining array suffix instead. -/
+private theorem array_suffix (xs : Array A₀) (f : A₀ → C → M (ForInStep C))
+    (i : Nat) (h : i ≤ xs.size) (b : C) :
+    Array.forIn'.loop xs (fun a _ => f a) i h b =
+      forIn (xs.toList.drop (xs.size - i)) b f := by
+  induction i generalizing b with
+  | zero =>
+    rw [Nat.sub_zero, ← Array.length_toList, List.drop_length, List.forIn_nil]
+    rfl
+  | succ i ih =>
+    have hi : xs.size - (i + 1) < xs.toList.length := Nat.sub_lt
+      (Nat.lt_of_lt_of_le (Nat.zero_lt_succ _) h) (Nat.zero_lt_succ _)
+    have hpos : 1 ≤ xs.size - i := Nat.le_sub_of_add_le (by rw [Nat.add_comm]; exact h)
+    have next : xs.size - (i + 1) + 1 = xs.size - i := by
+      rw [Nat.sub_add_eq, Nat.sub_add_cancel hpos]
+    rw [List.drop_eq_getElem_cons hi, next, Array.getElem_toList, List.forIn_cons]
+    simp only [Array.forIn'.loop, ih, Nat.sub_add_eq, Nat.sub_right_comm]
+    rfl
+
+private theorem array_as_list (xs : Array A₀) (b : C) (f : A₀ → C → M (ForInStep C)) :
+    forIn xs b f = forIn xs.toList b f := by
+  change Array.forIn'.loop xs (fun a _ => f a) xs.size (Nat.le_refl _) b = _
+  rw [array_suffix, Nat.sub_self, List.drop_zero]
+
 @[parametric] theorem list_array_forIn_rel :
     Rel.arr (ListArrayRel R₀) (Rel.arr Q (Rel.arr
       (Rel.arr R₀ (Rel.arr Q (L (ForInStepRel Q)))) (L Q)))
       (@ForIn.forIn M (List A₀) A₀ inferInstance C)
       (@ForIn.forIn N (Array B₀) B₀ inferInstance D) := by
   intro xs ys h i j hij f g k
-  rw [← Array.forIn_toList]
+  rw [array_as_list]
   exact list_forIn_rel xs ys.toList h i j hij f g k
+
+def ArrayListRel (R₀ : Rel A₀ B₀) : Rel (Array A₀) (List B₀) :=
+  fun xs ys => ListRel R₀ xs.toList ys
+
+@[parametric] theorem array_list_forIn_rel :
+    Rel.arr (ArrayListRel R₀) (Rel.arr Q (Rel.arr
+      (Rel.arr R₀ (Rel.arr Q (L (ForInStepRel Q)))) (L Q)))
+      (@ForIn.forIn M (Array A₀) A₀ inferInstance C)
+      (@ForIn.forIn N (List B₀) B₀ inferInstance D) := by
+  intro xs ys h i j hij f g k
+  rw [array_as_list]
+  exact list_forIn_rel xs.toList ys h i j hij f g k
 
 @[parametric] theorem array_forIn_rel :
     Rel.arr (ArrayRel R₀) (Rel.arr Q (Rel.arr
@@ -307,7 +363,7 @@ def ListArrayRel (R₀ : Rel A₀ B₀) : Rel (List A₀) (Array B₀) :=
       (@ForIn.forIn M (Array A₀) A₀ inferInstance C)
       (@ForIn.forIn N (Array B₀) B₀ inferInstance D) := by
   intro xs ys h i j hij f g k
-  rw [← Array.forIn_toList]
+  rw [array_as_list]
   exact list_array_forIn_rel xs.toList ys h i j hij f g k
 
 theorem listRel_refl (xs : List A₀) : ListRel Eq xs xs := by
@@ -315,47 +371,59 @@ theorem listRel_refl (xs : List A₀) : ListRel Eq xs xs := by
   | nil => exact .nil
   | cons _ _ ih => exact .cons rfl ih
 
--- The library conversion to List.range' uses choice. Simulate the counter directly.
-open Std.Legacy.Range in
-private theorem range_loop (r : Std.Legacy.Range) (f : Nat → C → M (ForInStep C))
-    (g : Nat → D → N (ForInStep D)) (k : Rel.arr Eq (Rel.arr Q (L (ForInStepRel Q))) f g)
-    (fuel i : Nat) (hle : r.stop - i ≤ fuel) (hs : (i - r.start) % r.step = 0)
-    (hl : r.start ≤ i) (a b) (h : Q a b) :
-    L Q (Std.Legacy.Range.forIn'.loop r (fun x _ => f x) a i hs hl)
-        (Std.Legacy.Range.forIn'.loop r (fun x _ => g x) b i hs hl) := by
-  induction fuel generalizing i a b with
-  | zero =>
-    have e : ¬ i < r.stop := by omega
-    rw [Std.Legacy.Range.forIn'.loop, Std.Legacy.Range.forIn'.loop, dite_eq_right e, dite_eq_right e]
-    exact pure_rel h
-  | succ n ih =>
-    rw [Std.Legacy.Range.forIn'.loop, Std.Legacy.Range.forIn'.loop]
-    by_cases e : i < r.stop
-    · rw [dite_eq_left e, dite_eq_left e]
-      apply bind_rel (k i i rfl a b h)
-      intro x y p
-      cases p with
-      | done hr => exact pure_rel hr
-      | yield hr =>
-        have := r.step_pos
-        exact ih (i + r.step) (by omega) _ _ _ _ hr
-    · rw [dite_eq_right e, dite_eq_right e]
-      exact pure_rel h
+/- Lean 4.37's stock range iterator itself depends on choice through
+well-founded recursion. Keep the relational proof parametric in the iterator
+and provide a scoped structural implementation for constructive clients. -/
+namespace StructuralRange
 
-@[parametric] theorem range_forIn_rel :
+def loop (f : Nat → C → M (ForInStep C)) (step : Nat) : Nat → Nat → C → M C
+  | 0, _, b => pure b
+  | n + 1, i, b => do
+    match ← f i b with
+    | .done c => pure c
+    | .yield c => loop f step n (i + step) c
+
+scoped instance (priority := high) : ForIn M Std.Legacy.Range Nat where
+  forIn r b f := loop f r.step r.size r.start b
+
+theorem loop_eq (f : Nat → C → M (ForInStep C)) (step n i : Nat) (b : C) :
+    loop f step n i b = forIn (List.range' i n step) b f := by
+  induction n generalizing i b with
+  | zero => rw [loop, List.range'_zero, List.forIn_nil]
+  | succ n ih =>
+    rw [loop, List.range'_succ, List.forIn_cons]
+    apply congrArg (Bind.bind (f i b))
+    funext s
+    cases s with
+    | done => rfl
+    | yield => exact ih _ _
+
+end StructuralRange
+
+def RangeLaw (M : Type u → Type v) [Monad M] [ForIn M Std.Legacy.Range Nat] (C : Type u) : Prop :=
+  ∀ (r : Std.Legacy.Range) (b : C) (f : Nat → C → M (ForInStep C)),
+    forIn r b f = forIn (List.range' r.start r.size r.step) b f
+
+open scoped StructuralRange in
+theorem structural_range_law : RangeLaw M C :=
+  fun r b f => StructuralRange.loop_eq f r.step r.size r.start b
+
+@[parametric] theorem range_forIn_rel [ForIn M Std.Legacy.Range Nat] [ForIn N Std.Legacy.Range Nat]
+    (left : RangeLaw M C) (right : RangeLaw N D) :
     Rel.arr Eq (Rel.arr Q (Rel.arr
       (Rel.arr Eq (Rel.arr Q (L (ForInStepRel Q)))) (L Q)))
       (@ForIn.forIn M Std.Legacy.Range Nat inferInstance C)
       (@ForIn.forIn N Std.Legacy.Range Nat inferInstance D) := by
   intro xs ys h i j hij f g k
   subst ys
-  exact range_loop xs f g k xs.stop xs.start (Nat.sub_le ..) (by simp) (Nat.le_refl _) i j hij
+  rw [left xs i f, right xs j g]
+  exact list_forIn_rel _ _ (listRel_refl _) i j hij f g k
 
-@[parametric] theorem listArray_nil : ListArrayRel R [] #[] := .nil
+@[parametric] theorem listArray_nil : ListArrayRel R [] (Array.emptyWithCapacity 0) := .nil
 
 @[parametric] theorem listArray_cons :
     Rel.arr R (Rel.arr (ListArrayRel R) (ListArrayRel R))
-      List.cons (fun x xs => #[x] ++ xs) := by
+      List.cons (fun x xs => (Array.emptyWithCapacity 1).push x ++ xs) := by
   intro x y h xs ys hs
   unfold ListArrayRel
   rw [Array.toList_append]
@@ -363,7 +431,7 @@ private theorem range_loop (r : Std.Legacy.Range) (f : Nat → C → M (ForInSte
 
 @[parametric] theorem listArray_append :
     Rel.arr (ListArrayRel R) (Rel.arr (ListArrayRel R) (ListArrayRel R))
-      (· ++ ·) (· ++ ·) := by
+      HAppend.hAppend HAppend.hAppend := by
   intro xs ys h us vs k
   unfold ListArrayRel
   rw [Array.toList_append]
@@ -431,6 +499,8 @@ partial def tag (e : Expr) : MetaM Op := do
   let e := e.cleanupAnnotations.headBeta
   if e.isLet then return ← tag (e.letBody!.instantiate1 e.letValue!)
   if e.isMData then return ← tag e.mdataExpr!
+  if e.isAppOf ``liftM then
+    if let some e' ← unfoldDefinition? e then return ← tag e'
   let head := e.getAppFn.constName?
   if let some n := head then
     if unfoldAttr.hasTag (← getEnv) n then
@@ -459,6 +529,7 @@ partial def hintsOf (r : Expr) : Array Expr := Id.run do
   if r.isAppOfArity ``Rel.arr 6 then return hintsOf args[4]! ++ hintsOf args[5]!
   if [``StateTRel, ``ReaderTRel, ``ExceptTRel, ``EStateMRel].any r.isAppOf then
     return hintsOf args[6]! ++ hintsOf args[7]!
+  if r.isAppOf ``IdRel then return #[]
   if r.hasLooseBVars || r.isAppOf ``Eq then return #[]
   return #[r]
 
@@ -529,7 +600,7 @@ private def closeLeaf (cfg : Config) (target : Expr) : TermElabM Expr := do
   let g ← mkFreshExprSyntheticOpaqueMVar target
   let saved ← Term.saveState
   try
-    let tac ← `(tactic| first | assumption | rfl | (simp only [*] <;> done) | (simp_all <;> done) | omega | grind)
+    let tac ← `(tactic| first | assumption | rfl | (simp only [*, Nat.two_mul, Nat.mul_two] <;> done) | (simp_all <;> done) | omega | grind)
     let [] ← Tactic.run g.mvarId! (Tactic.withoutRecover <| Tactic.evalTactic tac)
       | throwError "unsolved leaf"
     return ← instantiateMVars g
@@ -553,6 +624,13 @@ partial def solve (cfg : Config) (target : Expr) : TermElabM Expr := do
   if cfg.fuel == 0 then throwError "refinement depth limit at {t}"
   let cfg := { cfg with fuel := cfg.fuel - 1 }
   trace[Transport.refinement] "goal {t}"
+  if t.isAppOfArity ``RangeLaw 4 then
+    let args := t.getAppArgs
+    for rule in [``structural_range_law, ``Std.Legacy.Range.forIn_eq_forIn_range'] do
+      let c ← mkConstWithFreshMVarLevels rule
+      let proof := mkApp3 c args[0]! args[3]! args[1]!
+      if ← isDefEq (← inferType proof) t then return proof
+    return ← closeLeaf cfg t
   if t.isForall then
     return ← withLocalDeclD t.bindingName! t.bindingDomain! fun h => do
       mkLambdaFVars #[h] (← solve cfg (t.bindingBody!.instantiate1 h))
@@ -562,6 +640,12 @@ partial def solve (cfg : Config) (target : Expr) : TermElabM Expr := do
   let rhs ← tag t.appArg!
   let a := lhs.term
   let b := rhs.term
+  if cfg.generate && b.isApp && b.appFn!.isMVar && b.appArg!.isFVar then
+    -- In a dite branch the target function takes the concrete guard proof.
+    let out ← mkFreshExprMVar (← inferType b)
+    let pr ← solve cfg (mkApp2 r a out)
+    unify b.appFn! (← mkLambdaFVars #[b.appArg!] (← instantiateMVars out))
+    return pr
   if r.isAppOfArity ``Rel.arr 6 then
     let args := r.getAppArgs
     let d := args[4]!
@@ -631,6 +715,8 @@ partial def solve (cfg : Config) (target : Expr) : TermElabM Expr := do
       catch e =>
         s.restore
         trace[Transport.refinement] "rejected {n}: {e.toMessageData}"
+    if names.isEmpty && r.isAppOf ``IdRel && !(← inferType a).isAppOf ``Id then
+      return ← solve cfg (mkApp2 r.appArg! a b)
     if !cfg.generate && names.isEmpty && (← lifting? r).isSome then
       if let some a' ← unfoldDefinition? a then
         let b' := (← unfoldDefinition? b).getD b
@@ -649,25 +735,34 @@ open Refinement Tactic
 A StateM equality is reduced to a two-run simulation with equality on states. -/
 elab "monad_rel" hs:("[" term,* "]")? : tactic => withMainContext do
   let goal ← getMainGoal
-  let t ← instantiateMVars (← goal.getType)
-  let mut hints := #[]
-  if let some h := hs then
-    for stx in h.raw[1].getSepArgs do
-      let r ← Term.elabTerm stx none
-      Term.synthesizeSyntheticMVarsNoPostponing
-      hints := hints.push (← instantiateMVars r)
-  let mut g := goal
-  if t.isAppOf ``Eq then
-    if let some [g'] ← observing? (goal.apply (← mkConstWithFreshMVarLevels ``stateM_eq)) then
-      g := g'
-  let target ← instantiateMVars (← g.getType)
-  if target.getAppNumArgs ≥ 2 then hints := hints ++ hintsOf target.appFn!.appFn!
-  let p ← solve { hints, partialProof := true } target
-  let p ← instantiateMVars p
-  check p
-  unless ← isDefEq (← inferType p) target do throwError "monad_rel: unexpected proof type"
-  g.assign p
-  replaceMainGoal (← getMVars p).toList
+  let (_, goal) ← goal.intros
+  goal.withContext do
+    let t ← instantiateMVars (← goal.getType)
+    let mut hints := #[]
+    if let some h := hs then
+      for stx in h.raw[1].getSepArgs do
+        let r ← Term.elabTerm stx none
+        Term.synthesizeSyntheticMVarsNoPostponing
+        hints := hints.push (← instantiateMVars r)
+    let mut g := goal
+    if t.isAppOf ``Eq then
+      if t.appFn!.appArg! == t.appArg! then
+        goal.refl
+        replaceMainGoal []
+        return
+      let lemma := if t.appFn!.appArg!.isAppOf ``StateT.run then ``stateM_run_eq else ``stateM_eq
+      let saved ← saveState
+      if let some [g'] ← observing? (goal.apply (← mkConstWithFreshMVarLevels lemma)) then
+        g := g'
+      else saved.restore
+    let target ← instantiateMVars (← g.getType)
+    if target.getAppNumArgs ≥ 2 then hints := hints ++ hintsOf target.appFn!.appFn!
+    let p ← solve { hints, partialProof := true } target
+    let p ← instantiateMVars p
+    check p
+    unless ← isDefEq (← inferType p) target do throwError "monad_rel: unexpected proof type"
+    g.assign p
+    replaceMainGoal (← getMVarsNoDelayed p).toList
 
 end
 end Transport.Parametricity

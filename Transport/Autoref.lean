@@ -69,12 +69,19 @@ private partial def checkCarrier (body r : Expr) : MetaM Unit := do
     return
   let some (a,b) ← endpoints? r | return
   if ← isDefEq a b then return
-  if (body.find? (· == a)).isSome then
-    throwError "generated code still mentions the abstract carrier {a}"
+  -- Check intermediate values too. A call to a projection such as
+  -- Array.toList may have no explicit List parameter in the syntax.
+  forEachExpr body fun e => do
+    if e == a || (← inferType e) == a then
+      throwError "generated code still mentions the abstract carrier {a} at {e}"
 
 private def generate (src : Expr) (base : Option Expr) : TermElabM (Expr × Expr × Expr) := do
   let body ← normalize src
   let r ← inferTarget (← inferType src) base
+  if let some supplied := base then
+    let supplied ← instantiateMVars supplied
+    unless ((← instantiateMVars r).find? (· == supplied)).isSome do
+      throwError "the supplied relation {supplied} does not match the source type {← inferType src}"
   let some (dom,cod) ← endpoints? r | throwError "malformed relation {r}"
   unless ← isDefEq dom (← inferType src) do throwError "source type mismatch"
   -- Phase 3. Solve for both a program and a proof. No open proof goals
@@ -95,6 +102,11 @@ private def generate (src : Expr) (base : Option Expr) : TermElabM (Expr × Expr
   unless ← isDefEq (← inferType pr) (mkApp2 r src value) do throwError "invalid refinement proof"
   if value.getUsedConstants.contains src.constName! then throwError "residual call to {src}"
   checkCarrier value r
+  -- Check dependencies of imported rules as well as the proof syntax.
+  for n in pr.getUsedConstants ++ value.getUsedConstants do
+    let axs ← collectAxioms n
+    if axs.contains ``sorryAx || axs.contains ``Classical.choice then
+      throwError "refinement of {src} depends on {n} with axioms {axs}"
   return (r, value, pr)
 
 syntax (name := autorefCmd) "#autoref " ident " from " ident (" via " term)? : command
