@@ -125,6 +125,8 @@ example : ∀ xs : Array Nat, (xs.push 7).size = xs.size + 1 := by
 * `eexact` and `eassumption` transport a proof along an equality of propositions.
   `eapply` matches a conclusion the same way and leaves its premises as goals.
   `#simps_to expr` displays a simplification. `have_simps_to h : expr` keeps its proof.
+  On an equality goal, `simps_to` simplifies the left side and matches the result
+  against the right. It fails if simplification makes no progress.
 * Register an equality or equivalence with `@[eunif_hint]`. Ordinary hints match
   without calling other hints. Use `@[local eunif_hint local_rec]` for bounded
   chaining within a section. `@[eunif_hint_rec]` also enables bounded chaining.
