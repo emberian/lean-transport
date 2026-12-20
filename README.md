@@ -1,4 +1,4 @@
-# lean-transport v0.2
+# lean-transport v0.3
 
 `transport` follows a change through a Lean 4 project. It can repair proofs, show which theorems
 still compile after a specification changes, and group failures that need the same bridge lemma.
@@ -100,6 +100,50 @@ can be **retyped** to the newly computed literal. Review these separately becaus
 the assertion. The census includes both versions. The same mechanism can update `#guard` and
 `#guard_msgs`. Regions between `-- transport:gen TERM` and `-- transport:end` are regenerated
 from a Lean expression of type `String`.
+
+## Interactive proofs
+
+Add this package as a Lake dependency and use `import Transport`. For a smaller import,
+`Transport.EUnif` provides the equational tactics and `Transport.Search` adds proof search
+and one-sided transfer.
+
+```lean
+import Transport
+
+example (P : Nat → Prop) (n : Nat) (h : P (n + 1)) : P (1 + n) := by
+  eexact h
+
+example (xs : List Nat) : xs ++ [] = xs := by
+  have_simps_to h : xs ++ []
+  exact h
+
+example : ∀ xs : Array Nat, (xs.push 7).size = xs.size + 1 := by
+  transfer
+  simp
+```
+
+* `eexact` and `eassumption` transport a proof along an equality of propositions.
+  `eapply` matches a conclusion the same way and leaves its premises as goals.
+  `#simps_to expr` displays a simplification. `have_simps_to h : expr` keeps its proof.
+* Register an equality or equivalence with `@[eunif_hint]`. Ordinary hints match
+  without calling other hints. Use `@[local eunif_hint local_rec]` for bounded
+  chaining within a section. `@[eunif_hint_rec]` also enables bounded chaining.
+  `Transport.eUnify` returns equality evidence and rolls back failed matches.
+  `Transport.EUnifCfg` controls simplification, arithmetic and higher-order search.
+* `zip` commits to `@[zip_safe]` rules and explores `@[zip_rule 100]` alternatives
+  by cumulative cost. Higher numbers give higher priority. Search defaults to 128
+  nodes and depth 12. Unsolved premises remain available for the next tactic.
+  `zip?` suggests an `exact` or `refine` step. Enable `trace.Transport.search`
+  to inspect the choices.
+* `transfer` infers a source proposition and leaves it as the goal. In the array
+  example this gives `∀ xs : List Nat, (xs ++ [7]).length = xs.length + 1`.
+  `transfer?` displays that proposition. `transfer [R, S]` tries explicit relations
+  before `@[parametric_rel]` registrations and the default list views of arrays
+  and byte arrays. Define operation bridges with `@[parametric]`. A universal
+  goal needs `RightTotal R` or a validity guard with `DomainRightTotal R Valid`.
+  An existential needs `LeftTotal R`. The `eliminate_domrng` tactic uses local
+  facts, instances and search rules to prove these grades. See the
+  [worked examples](tests/EUnifAndTransferTest.lean).
 
 ## Relational transfer
 
