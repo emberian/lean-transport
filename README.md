@@ -282,14 +282,19 @@ The map itself computes without choice.
 For closed records use `#derive_transport Old New via [balance ↦ funds]`.
 Other fields match by name, in any order. Register the field relations using
 `@[parametric_rel]` first. The generated `Old_New_Rel_Valid` combines the
-field domains. When a source proof must be reconstructed, the guard asks for
+field domains. You can state the resulting bounds inline in a theorem.
+When a source proof must be reconstructed, the guard asks for
 data satisfying the source invariant. The [account example](tests/BnfAndLiftTest.lean)
 transports a theorem across a bounded representation with an erased proof.
 
 `#lift_def` uses an encoder (`HasG2a`) for outputs and a decoder
-(`HasG2b R.inv`) for inputs, composing them through arrows and derived
-datatypes. It accepts a full signature relation after `via` and emits a
-registered theorem and a simp equation. `#register_fast_impl spec fast := proof`
+(`HasG2b R.inv`) for inputs, composing them through arrows, built-in containers
+and derived datatypes. It accepts a named base relation or a full signature
+relation after `via` and emits a registered theorem and a simp equation.
+You can also supply a `PartialRetraction` instance or register a
+`PartialGaloisConn Eq Eq encode decode` with `#derive_transport Old New via conn`.
+More general partial connections require domain evidence.
+`#register_fast_impl spec fast := proof`
 registers a kernel-checked compiler rewrite when both functions have the same
 type. The default equality proof is `rfl`.
 
@@ -302,7 +307,6 @@ The dual operation uses `CoalgConfig` and `corec`.
 `#assert_no_scar Old toOld ofOld in g g.code` traces kernel types and bodies
 and compiled IR calls, reporting a dependency path on failure. Run it in the
 defining module so Lean has the full bodies and compiler output available.
-
 
 ## Reports and CI
 

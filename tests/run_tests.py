@@ -568,6 +568,11 @@ def bad (x : String) : Packet := x
     assert "sorryAx" not in checked.stdout and "uses `sorry`" not in checked.stdout
     print("      PASS: proof search and transfer verified.")
 
+    print("[extra] Checking datatype derivation, lifting and dependency guards...")
+    checked = run_cmd(["lake", "env", "lean", "tests/BnfAndLiftTest.lean"], cwd=REPO_ROOT)
+    assert "[OK] Datatype and lifting axioms" in checked.stdout, checked.stdout
+    assert "sorryAx" not in checked.stdout and "uses `sorry`" not in checked.stdout
+
     print("\nALL 10 END-TO-END TRANSPORT SUITES PASSED!")
     return 0
 

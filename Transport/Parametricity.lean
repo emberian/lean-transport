@@ -1721,7 +1721,7 @@ private def relEndpoints? (R : Expr) : MetaM (Option (Expr × Expr)) := do
   | .forallE _ A body _ =>
     let body' ← whnf body
     match body' with
-    | .forallE _ B _ _ =>
+    | .forallE _ B (.sort .zero) _ =>
       if !B.hasLooseBVars then return some (A, B) else return none
     | _ => return none
   | _ => return none
@@ -1743,6 +1743,14 @@ partial def synthTypeRel (A B : Expr) : SynthM Expr := do
   -- 2. Structural container relators
   let Aw ← whnf A
   let Bw ← whnf B
+  -- A derived T.rel is a relator factory. Instantiate it afresh at each
+  -- occurrence (even two occurrences in one product may have different levels).
+  if let some head := Aw.getAppFn.constName? then
+    let factory := head ++ `rel
+    if Bw.isAppOf head && Aw.getAppNumArgs > 0 && Aw.getAppNumArgs == Bw.getAppNumArgs &&
+        ctx.rels.any (·.isConstOf factory) then
+      let rs ← Aw.getAppArgs.zipWithM synthTypeRel Bw.getAppArgs
+      return ← mkAppM factory rs
   if Aw.isAppOfArity ``List 1 && Bw.isAppOfArity ``List 1 then
     let rElem ← synthTypeRel Aw.appArg! Bw.appArg!
     return ← mkAppM ``ListRel #[rElem]
