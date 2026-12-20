@@ -57,15 +57,21 @@ def cmdLabel (ns : Name) (stx : Syntax) (line : Nat) : String × String :=
   match findKind? inner (· == ``Lean.Parser.Command.declId) with
   | some d =>
     let n := d[0].getId
-    ((if ns.isAnonymous then n else ns ++ n).toString, kind)
+    let rootPfx := Name.mkSimple "_root_"
+    let full :=
+      if rootPfx.isPrefixOf n then n.replacePrefix rootPfx .anonymous
+      else if ns.isAnonymous then n else ns ++ n
+    (full.toString, kind)
   | none => (s!"{kind}@{line}", kind)
 
-/-- Is `c` an identifier character (for whole-word renames)? -/
+/-- Is `c` a character of one identifier COMPONENT (for whole-component renames: `.` is a boundary,
+so `rotated187` is renamed inside `Ns.rotated187.pads` but not inside `rotated187_legal`)? -/
 def identChar (c : Char) : Bool :=
-  c.isAlphanum || c == '_' || c == '\'' || c == '.' || c == '!' || c == '?'
+  c.isAlphanum || c == '_' || c == '\'' || c == '!' || c == '?'
 
 /-- Whole-word replacement of `old` by `new` (word = maximal run of identifier characters). -/
 def replaceWord (s old new : String) : String := Id.run do
+  if old.isEmpty then return s
   let cs := s.toList
   let o := old.toList
   let mut out : Array Char := #[]
@@ -129,5 +135,186 @@ partial def rewriteSites (src : String) (pat : Syntax) (tmpl : String) (stx : Sy
 def applyEdits (src : String) (es : Array (String.Pos.Raw × String.Pos.Raw × String)) : String :=
   let es := es.qsort (fun a b => a.1.byteIdx > b.1.byteIdx)
   es.foldl (fun s (b, e, r) => splice s b e r) src
+
+/-- Does `[b, e)` contain `pos`? -/
+def spanContains (b e pos : String.Pos.Raw) : Bool :=
+  b.byteIdx ≤ pos.byteIdx && pos.byteIdx ≤ e.byteIdx
+
+def spanLen (b e : String.Pos.Raw) : Nat :=
+  e.byteIdx - b.byteIdx
+
+/-- Collect all proof/value RHS container bodies inside a declaration syntax tree `d`:
+* `declValSimple` (`:= body`)
+* `declValEqns` (`| pat => body`)
+* `whereDecls` (`where aux ... := body` / equational `where` items)
+* `structInstField` (`where field := body` or `{ field := body }`)
+* `binderDefault` (`structure` / `class` default field `:= body`) -/
+partial def collectProofBodies (stx : Syntax) : Array Syntax := Id.run do
+  let mut out : Array Syntax := #[]
+  let kt := kindTail stx.getKind
+  if kt == "whereDecls" then
+    for a in stx.getArgs do
+      out := out ++ collectWhereBodies a
+    return out
+  if kt == "structInstField" then
+    for a in stx.getArgs do
+      out := out ++ collectFieldBodies a
+    return out
+  if kt == "declValEqns" then
+    if stx.getNumArgs > 0 then
+      out := out ++ collectMatchAltRhs stx[0]
+    return out
+  if kt == "binderDefault" && stx.getNumArgs ≥ 2 then
+    out := out.push stx[1]
+    return out
+  if kt == "declValSimple" && stx.getNumArgs ≥ 2 then
+    -- Collect nested `whereDecls` and `structInstField` containers too so smaller spans win first.
+    for i in [2:stx.getNumArgs] do
+      out := out ++ collectProofBodies stx[i]!
+    if kindTail stx[1].getKind == "structInst" then
+      out := out ++ collectProofBodies stx[1]
+    out := out.push stx[1]
+    return out
+  for a in stx.getArgs do
+    out := out ++ collectProofBodies a
+  return out
+where
+  collectMatchAltRhs (s : Syntax) : Array Syntax := Id.run do
+    let mut res : Array Syntax := #[]
+    if kindTail s.getKind == "matchAlt" && s.getNumArgs ≥ 4 then
+      res := res.push s[3]
+      -- Also check any `whereDecls` attached to the match arm, without recursing into inner `match` terms.
+      return res
+    for a in s.getArgs do
+      if kindTail a.getKind == "whereDecls" then
+        res := res ++ collectProofBodies a
+      else
+        res := res ++ collectMatchAltRhs a
+    return res
+  collectWhereBodies (s : Syntax) : Array Syntax := Id.run do
+    let mut res : Array Syntax := #[]
+    let k := kindTail s.getKind
+    if k == "letIdDecl" && s.getNumArgs ≥ 5 then
+      res := res.push s[4]
+    else if k == "letEqnsDecl" then
+      res := res ++ collectMatchAltRhs s
+    else if k == "letPatDecl" && s.getNumArgs ≥ 4 then
+      res := res.push s[s.getNumArgs - 1]!
+    else
+      for a in s.getArgs do
+        res := res ++ collectWhereBodies a
+    return res
+  collectFieldBodies (s : Syntax) : Array Syntax := Id.run do
+    let mut res : Array Syntax := #[]
+    let k := kindTail s.getKind
+    if k == "structInstFieldDef" && s.getNumArgs ≥ 3 then
+      res := res.push s[2]
+    else if k == "structInstFieldEqns" then
+      res := res ++ collectMatchAltRhs s
+    else
+      for a in s.getArgs do
+        res := res ++ collectFieldBodies a
+    return res
+
+/-- Unwrap focusing tactic wrappers (`· seq` or `case tag => seq`) to their body `tacticSeq` so
+surgical replacement never deletes the bullet or `case` header. -/
+private def unwrapFocusTactic (step : Syntax) : Syntax :=
+  if step.getKind == ``Lean.cdot && step.getNumArgs ≥ 2 then step[1]
+  else if kindTail step.getKind == "case" && step.getNumArgs ≥ 4 then step[3]
+  else if kindTail step.getKind == "case'" && step.getNumArgs ≥ 4 then step[3]
+  else step
+
+/-- Collect all tactic steps inside any `tacticSeq` (`tacticSeq1Indented` / `tacticSeqBracketed`)
+within `stx`, paired with the number of steps in their enclosing `tacticSeq`. -/
+partial def collectTacticSteps (stx : Syntax) : Array (Syntax × Nat) := Id.run do
+  let mut out : Array (Syntax × Nat) := #[]
+  let k := stx.getKind
+  if k == ``Lean.Parser.Tactic.tacticSeq1Indented && stx.getNumArgs ≥ 1 then
+    let items := stx[0].getArgs
+    let nSteps := (items.size + 1) / 2
+    let mut i := 0
+    while i < items.size do
+      let step := items[i]!
+      out := out.push (unwrapFocusTactic step, nSteps)
+      out := out ++ collectTacticSteps step
+      i := i + 2
+    return out
+  if k == ``Lean.Parser.Tactic.tacticSeqBracketed && stx.getNumArgs ≥ 2 then
+    let items := stx[1].getArgs
+    let nSteps := (items.size + 1) / 2
+    let mut i := 0
+    while i < items.size do
+      let step := items[i]!
+      out := out.push (unwrapFocusTactic step, nSteps)
+      out := out ++ collectTacticSteps step
+      i := i + 2
+    return out
+  for a in stx.getArgs do
+    out := out ++ collectTacticSteps a
+  return out
+
+/-- Find the innermost tactic step inside `body` spanning `errPos`, along with its enclosing
+`tacticSeq` step count. -/
+def findInnermostTacticStep? (body : Syntax) (errPos : String.Pos.Raw) : Option (Syntax × Nat) := Id.run do
+  let steps := collectTacticSteps body
+  let mut best : Option (Syntax × Nat × Nat) := none
+  for (s, cnt) in steps do
+    if let some (sb, se) := rangeOf s then
+      if spanContains sb se errPos then
+        let len := spanLen sb se
+        match best with
+        | none => best := some (s, cnt, len)
+        | some (_, _, bLen) =>
+          if len ≤ bLen then best := some (s, cnt, len)
+  return best.map fun (s, cnt, _) => (s, cnt)
+
+/-- If `step` is `have h : P := rhs` where `rhs` is NOT a `byTactic` and `rhs` spans `errPos`,
+return `rhs` so surgical repair can replace `rhs` with `(by ...)` while keeping `h` bound! -/
+def findHaveNonByRhs? (step : Syntax) (errPos : String.Pos.Raw) : Option Syntax := do
+  if kindTail step.getKind != "tacticHave__" then failure
+  let ld ← findKind? step (fun k => kindTail k == "letIdDecl")
+  if ld.getNumArgs < 5 then failure
+  let rhs := ld[4]
+  if kindTail rhs.getKind == "byTactic" then failure
+  let (rb, re) ← rangeOf rhs
+  if spanContains rb re errPos then return rhs else failure
+
+/-- Find the innermost term/ident syntax node inside `root` spanning `errPos` (excluding bare
+punctuation/keyword atoms) for targeted `--iso` coercion/projection wrapping. -/
+partial def findInnermostTermAt? (root : Syntax) (errPos : String.Pos.Raw) : Option Syntax := Id.run do
+  let mut best : Option (Syntax × Nat) := none
+  let rec visit (s : Syntax) (acc : Option (Syntax × Nat)) : Option (Syntax × Nat) :=
+    let acc' :=
+      match s with
+      | .atom _ _ | .missing => acc
+      | .ident .. =>
+        match rangeOf s with
+        | some (b, e) =>
+          if spanContains b e errPos then
+            let len := spanLen b e
+            match acc with
+            | none => some (s, len)
+            | some (_, bl) => if len ≤ bl then some (s, len) else acc
+          else acc
+        | none => acc
+      | .node _ k _ =>
+        let kt := kindTail k
+        let isTermLike :=
+          kt == "app" || kt == "paren" || kt == "proj" || kt == "num" || kt == "str" ||
+          kt.startsWith "term"
+        if isTermLike then
+          match rangeOf s with
+          | some (b, e) =>
+            if spanContains b e errPos then
+              let len := spanLen b e
+              match acc with
+              | none => some (s, len)
+              | some (_, bl) => if len ≤ bl then some (s, len) else acc
+            else acc
+          | none => acc
+        else acc
+    s.getArgs.foldl (fun a c => visit c a) acc'
+  best := visit root none
+  return best.map (·.1)
 
 end Transport

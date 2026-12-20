@@ -548,9 +548,10 @@ open Lean Meta in
   match ← synthesizeRelTransfer #[relExpr] thmExpr targetTy with
   | .ok _ _ => throwError "UNEXPECTED: covariant Eq on non-RightUnique BufRel should have failed!"
   | .error msg =>
-    IO.println s!"[OK] Correctly rejected covariant Eq without RightUnique: {msg}"
+    unless msg.contains "RightUnique" do throwError "Wrong rejection: {msg}"
+    IO.println "[OK] Correctly rejected covariant Eq without RightUnique"
   | .missingBridges _ detail =>
-    IO.println s!"[OK] Correctly rejected covariant Eq without RightUnique: {detail}"
+    throwError "Expected a missing grade, got missing bridge: {detail}"
 
 /-- Unbridged operations (deliberately NO `@[parametric]` tag). -/
 def absBonus (x : BoundedAccts) : Nat := bTotalBalance x + 1
@@ -578,19 +579,41 @@ open Lean Meta in
       throwError "Expected at least one MissingBridge entry!"
     let decl := bridges[0]!.suggestedDecl
     IO.println s!"[OK] Emitted minimal bridge: {decl}"
-    let has (sub : String) := (decl.splitOn sub).length > 1
-    if !(has "Rel.arr" && has "BufRel" && has "absBonus" && has "bufBonus") then
-      throwError s!"Bridge suggestion missing expected components: {decl}"
+    let expected ← mkAppM ``Rel.arr #[relExpr, ← mkAppOptM ``Eq #[mkConst ``Nat]]
+    unless ← isDefEq bridges[0]!.requiredType (mkApp2 expected (mkConst ``absBonus) (mkConst ``bufBonus)) do
+      throwError "Wrong bridge type: {decl}"
+
+-- Congruence handles the outer operation. Report the missing inner pair.
+theorem abs_bonus_nested : ∀ x, Nat.succ (absBonus x) > 0 := fun _ => Nat.succ_pos _
+
+open Lean Meta in
+#eval show MetaM Unit from do
+  let target ← withLocalDeclD `buf (mkConst ``ByteArray) fun buf => do
+    let lhs := mkApp (mkConst ``Nat.succ) (mkApp (mkConst ``bufBonus) buf)
+    let gt ← mkAppM ``GT.gt #[lhs, mkNatLit 0]
+    mkForallFVars #[buf] (← mkArrow (mkApp (mkConst ``ValidBuf) buf) gt)
+  match ← synthesizeRelTransfer #[mkConst ``BufRel] (mkConst ``abs_bonus_nested) target with
+  | .missingBridges #[b] _ =>
+    unless b.absOp.isConstOf ``absBonus && b.concOp.isConstOf ``bufBonus do
+      throwError "Expected a leaf under congruence, got {b.suggestedDecl}"
+  | _ => throwError "Expected a missing inner bridge"
 
 /-! ## 5. Strict Axiom Audit -/
 
-/- Verify no `sorryAx`, no univalence, and no non-standard axioms appear in any transported theorem. -/
-#print axioms conc_conservation
-#print axioms conc_conservation_cmd
-#print axioms conc_liveness_valid
-#print axioms conc_liveness
-#print axioms conc_distinct_balances
-#print axioms conc_list_len_and_sum
-#print axioms conc_list_domain_guarded
+open Lean Meta in
+#eval show MetaM Unit from do
+  let targets := #[``conc_conservation, ``conc_conservation_cmd, ``conc_liveness_valid,
+    ``conc_liveness, ``conc_distinct_balances, ``conc_list_len_and_sum, ``conc_list_domain_guarded]
+  -- Arithmetic proofs in the source and codec may use Classical.choice on
+  -- some toolchains. Transfer should introduce no new axiom of its own.
+  let inputs := #[``abs_conservation, ``abs_liveness, ``abs_distinct_balances, ``abs_list_len_and_sum,
+    ``totalBalance_rel, ``transferPair_rel, ``nonEmpty_rel, ``instDomainRightTotalBufRelValid,
+    ``instPartialGaloisBufRel, ``instRelImpliesValidBufRelValid, ``acct_balance_rel]
+  let allowed ← inputs.foldlM (fun acc n => do return acc ++ (← collectAxioms n)) #[]
+  for n in targets do
+    for ax in ← collectAxioms n do
+      unless allowed.contains ax && #[``propext, ``Quot.sound, ``Classical.choice].contains ax do
+        throwError "{n} depends on unexpected axiom {ax}"
+  IO.println s!"[OK] Checked axioms of {targets.size} transported theorems"
 
 end ParametricityTests

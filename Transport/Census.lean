@@ -29,11 +29,47 @@ def Status.label : Status → String
   | .closed => "closed" | .broken => "broken" | .repaired => "repaired"
   | .retyped => "retyped" | .rewritten => "rewritten" | .residual => "residual"
 
+/-- Representation-isomorphism triple (`--iso OLD,NEW,EMBED,PROJ,LAW`), where
+`embed : Old → New`, `proj : New → Old`, and `law : ∀ x, proj (embed x) = x`. -/
+structure IsoSpec where
+  oldType : String
+  newType : String
+  embed : String
+  proj : String
+  law : String
+  deriving ToJson, FromJson, BEq, Inhabited, Repr
+
+/-- All module artifact paths associated with an `.olean` path `p`:
+`.olean`, `.olean.server`, `.olean.private`, `.ir`, `.ir.sig`, and `.ilean`. -/
+def companionPaths (p : System.FilePath) : Array System.FilePath :=
+  #[p, p.addExtension "server", p.addExtension "private",
+    p.withExtension "ir", p.withExtension "ir.sig", p.withExtension "ilean"]
+
+/-- Never write through a stale companion symlink if unlinking it fails. -/
+def removeIfPresent (p : System.FilePath) : IO Unit := do
+  try IO.FS.removeFile p catch e =>
+    unless e matches .noFileOrDirectory .. do throw e
+
 structure Edit where
   strategy : String
   old : String
   new : String
   deriving ToJson, FromJson, Inhabited
+
+/-- Evidence from a failed relational proof attempt, before trying the next candidate. -/
+structure TransferFailure where
+  tactic : String
+  detail : String
+  missingBridges : Array String := #[]
+  deriving ToJson, FromJson, Inhabited
+
+/-- Wire format shared with LeanAudit.Finding. -/
+structure Finding where
+  severity : String
+  rule : String
+  decl : String
+  detail : String
+  deriving ToJson, FromJson, Inhabited, BEq
 
 structure Record where
   name : String
@@ -43,6 +79,15 @@ structure Record where
   status : Status
   errors : Array Diag := #[]
   edits : Array Edit := #[]
+  goals : Array String := #[]
+  transferFailures : Array TransferFailure := #[]
+  ratchetFindings : Array Finding := #[]
+  ratchetRejections : Array String := #[]
+  inTypeCone : Bool := false
+  inProofCone : Bool := false
+  positiveTriggers : Array String := #[]
+  negativeTriggers : Array String := #[]
+  sensitivity : Option String := none
   deriving ToJson, FromJson, Inhabited
 
 structure ModuleReport where

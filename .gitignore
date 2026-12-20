@@ -1,2 +1,5 @@
 .lake/
+tests/fixture/.lake/
 out/
+transport-out/
+__pycache__/

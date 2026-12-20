@@ -1,13 +1,15 @@
-import Lean
+module
+public import Lean
+public meta import Lean
 
 /-!
 # Graded Binary Parametricity & Type-Directed Proof Transfer
 
 Implements asymmetric graded binary parametricity inspired by:
-- **Trocq** (Cohen, Crance, Mahboubi, POPL 2024): proof transfer for free without the
+- **Trocq** (Cohen, Crance, Mahboubi, arXiv:2310.14022): proof transfer for free without the
   univalence axiom, using asymmetric relational grades (`LeftTotal`, `RightTotal`,
   `LeftUnique`, `RightUnique`, and map-class hierarchy `M0`..`M3`).
-- **Transport via Partial Galois Connections** (Kappelmann, APLAS 2023): partial Galois
+- **Transport via Partial Galois Connections** (Kappelmann, arXiv:2303.05244): partial Galois
   connections, partial equivalence relations, dependent function relators, and domain-guarded
   universal transfer (`DomainRightTotal`, `PartialGalois`).
 
@@ -26,12 +28,14 @@ Implements asymmetric graded binary parametricity inspired by:
    - `transfer_exists` (`[LeftTotal R]`) and `transfer_exists_with_valid`.
 4. **`MetaM` type-directed proof-term synthesizer** (`synthesizeRelTransfer`):
    - `@[parametric]` leaf bridge registry & `@[parametric_rel]` base relation registry,
-   - Direct $O(|T|)$ structural proof-term construction (no tactic search),
+   - Direct structural proof-term construction (no tactic search),
    - Exact minimal missing-bridge emission when a leaf operation lacks a `@[parametric]` proof,
    - Exposed via `#transport_parametric` command and `transport_parametric` tactic.
 -/
 
 namespace Transport.Parametricity
+
+@[expose] public section
 
 /-! ## Section 1: Core Relation Algebra -/
 
@@ -71,7 +75,7 @@ def arr {A₁ : Sort u₁} {B₁ : Sort v₁} {A₂ : Sort u₂} {B₂ : Sort v�
     (R₁ : Rel A₁ B₁) (R₂ : Rel A₂ B₂) : Rel (A₁ → A₂) (B₁ → B₂) :=
   fun f g => ∀ a b, R₁ a b → R₂ (f a) (g b)
 
-/-- Dependent function relator (Kappelmann APLAS 2023 §3.2): target relation may depend on both
+/-- Dependent function relator (Kappelmann arXiv:2303.05244 §3.2): target relation may depend on both
 inputs and the witness that they are related. -/
 def darr {A₁ : Sort u₁} {B₁ : Sort v₁} {A₂ : A₁ → Sort u₂} {B₂ : B₁ → Sort v₂}
     (R₁ : Rel A₁ B₁) (R₂ : ∀ a b, R₁ a b → Rel (A₂ a) (B₂ b)) :
@@ -205,7 +209,7 @@ theorem DomainLeftTotal.of_imp {A : Sort u} {B : Sort v} {R : Rel A B}
     DomainLeftTotal R V₂ :=
   ⟨fun a ha => DomainLeftTotal.domainLeftTotal a (h a ha)⟩
 
-/-- Trocq's map-class lattice grades (Cohen–Crance–Mahboubi POPL 2024, Def. 5–6).
+/-- Trocq's map-class lattice grades (Cohen–Crance–Mahboubi arXiv:2310.14022, Def. 5–6).
 Because Lean 4 has proof irrelevance for `Prop`, Trocq's `M4` coherence condition
 `(g1 a b) ∘ (g2 a b) ≑ id` holds automatically on `Prop`-valued relations, collapsing `M4`
 into `M3` with zero univalence axiom! -/
@@ -406,11 +410,11 @@ instance instDomainRightTotalPartialCograph {A : Type u} {B : Type v} (decode : 
 
 /-! ## Section 3: Kappelmann Partial Galois Connections & Codec `PartialGalois` -/
 
-/-- Kappelmann's Galois relator (`L /` in APLAS 2023 §3.3). -/
+/-- Kappelmann's Galois relator (`L /` in arXiv:2303.05244 §3.3). -/
 def galoisRel {A : Sort u} {B : Sort v} (L : Rel A A) (R : Rel B B) (r : B → A) : Rel A B :=
   fun a b => Rel.codom R b ∧ L a (r b)
 
-/-- Kappelmann's Partial Galois Connection (`L ⊣ R l r`, APLAS 2023 §3.4). -/
+/-- Kappelmann's Partial Galois Connection (`L ⊣ R l r`, arXiv:2303.05244 §3.4). -/
 structure PartialGaloisConn {A : Sort u} {B : Sort v}
     (L : Rel A A) (R : Rel B B) (l : A → B) (r : B → A) : Prop where
   galoisProp : ∀ a b, Rel.dom L a → Rel.codom R b → (L a (r b) ↔ R (l a) b)
@@ -596,7 +600,7 @@ inductive Polarity where
   deriving DecidableEq, Repr, Inhabited
 
 /-- Flip polarity across contravariant positions (`→` premise, `¬`, `≠`). -/
-def Polarity.flip : Polarity → Polarity
+meta def Polarity.flip : Polarity → Polarity
   | .pos => .neg
   | .neg => .pos
   | .bi  => .bi
@@ -1569,9 +1573,11 @@ theorem sum_inr_rel {A₁ : Type u₁} {B₁ : Type v₁} {A₂ : Type u₂} {B�
     Rel.arr R₂ (SumRel R₁ R₂) Sum.inr Sum.inr :=
   fun _ _ h => .inr h
 
+end
+
 /-! ## Section 6: `@[parametric]` Registry & `MetaM` Type-Directed Proof Synthesizer -/
 
-section MetaSynthesizer
+public meta section MetaSynthesizer
 open Lean Meta Elab Command Tactic
 
 /-- An entry in the `@[parametric]` lemma database, indexed by head constants of the
@@ -1839,59 +1845,33 @@ private def buildMissingBridge (R : Expr) (t_abs t_conc : Expr) : SynthM Missing
   let t_conc ← instantiateMVars t_conc
   let fAbs := t_abs.getAppFn
   let fConc := t_conc.getAppFn
-  let aArgs := t_abs.getAppArgs
-  let bArgs := t_conc.getAppArgs
-  -- Walk trailing explicit arguments of matching arity to build `Rel.arr R₁ ... R fAbs fConc`
-  let n := min aArgs.size bArgs.size
-  let mut relCur := R
-  let mut absCur := t_abs
-  let mut concCur := t_conc
-  let mut built := false
-  if aArgs.size == bArgs.size && n > 0 then
-    -- Peel explicit non-dependent arguments from right to left
-    let fAbsTy ← inferType fAbs
-    let (_, bis, _) ← forallMetaTelescopeReducing fAbsTy (some n)
-    let mut k := n
-    let mut ok := true
-    let mut argRels : Array Expr := #[]
-    while k > 0 do
-      k := k - 1
-      let bi := bis.getD k .default
-      if !bi.isExplicit then
-        ok := false
-        break
-      let ta ← inferType aArgs[k]!
-      let tb ← inferType bArgs[k]!
-      let rK? ← try some <$> synthTypeRel ta tb catch _ => pure none
-      match rK? with
-      | some rK => argRels := argRels.push rK
-      | none => ok := false; break
-    if ok && argRels.size > 0 then
-      -- `argRels` is collected right-to-left, so folding left-to-right wraps innermost first
-      let mut r := R
-      for rK in argRels do
-        r ← mkAppM ``Rel.arr #[rK, r]
-      let reqTy ← mkAppM' r #[fAbs, fConc]
-      let reqStr := toString (← ppExpr reqTy)
-      let absName := fAbs.constName?.map (·.getString!) |>.getD "absOp"
-      let concName := fConc.constName?.map (·.getString!) |>.getD "concOp"
-      return {
-        absOp := fAbs
-        concOp := fConc
-        requiredType := reqTy
-        suggestedDecl := s!"@[parametric] theorem {absName}_{concName}_rel : {reqStr} := by sorry"
-      }
-  -- Fallback: full application relation `R t_abs t_conc`
-  let reqTy := mkApp2 relCur absCur concCur
-  let reqStr := toString (← ppExpr reqTy)
+  -- Peel a matching suffix only. Specialize implicit parameters and stop at
+  -- dependencies, where a nondependent arrow would be ill-typed.
+  let mut left := t_abs
+  let mut right := t_conc
+  let mut rel := R
+  while left.isApp && right.isApp do
+    let .forallE _ a u bi ← whnf (← inferType left.appFn!) | break
+    let .forallE _ b v bj ← whnf (← inferType right.appFn!) | break
+    if !bi.isExplicit || !bj.isExplicit || u.hasLooseBVars || v.hasLooseBVars then break
+    let some argRel ← try some <$> synthTypeRel a b catch _ => pure none | break
+    rel ← mkAppM ``Rel.arr #[argRel, rel]
+    left := left.appFn!
+    right := right.appFn!
+  let reqTy ← mkForallFVars (← getLCtx).getFVars (mkApp2 rel left right) (usedOnly := true)
+  check reqTy
+  -- A stable, qualified signature can be grouped across namespaces and pasted
+  -- into a bridge module. No placeholder proof is introduced.
+  let reqStr ← withOptions (fun o => (o.setBool `pp.fullNames true).setBool `pp.fieldNotation false) do
+    pure ((← ppExpr reqTy).pretty 1000000)
   let absName := fAbs.constName?.map (·.getString!) |>.getD "abs"
   let concName := fConc.constName?.map (·.getString!) |>.getD "conc"
-  let _ := built
+  let label := Name.mkSimple s!"{absName}_{concName}_rel"
   return {
     absOp := fAbs
     concOp := fConc
     requiredType := reqTy
-    suggestedDecl := s!"@[parametric] theorem {absName}_{concName}_rel : {reqStr} := by sorry"
+    suggestedDecl := s!"@[parametric] theorem {label} : {reqStr}"
   }
 
 /-- Check if an expression is a `LE.le` or `GE.ge` comparison, normalizing `a ≥ b` to `b ≤ a`. -/
@@ -2237,7 +2217,7 @@ partial def synthTermRel (R : Expr) (t_abs t_conc : Expr) (ctx : Array RelBind) 
             let prf ← synthTermRel R₂ bodyA bodyB (ctx.push { a, b, rel := R₁, hab })
             mkLambdaFVars #[a, b, hab] prf
 
-  -- Rule 4: Indexed `@[parametric]` lemma lookup (O(1) by head constant pair)
+  -- Rule 4: Filter registered bridges by head constant pair
   let hAbs? := t_abs.getAppFn.constName?
   let hConc? := t_conc.getAppFn.constName?
   let entries ← lookupParametricEntries hAbs? hConc?
@@ -2251,6 +2231,7 @@ partial def synthTermRel (R : Expr) (t_abs t_conc : Expr) (ctx : Array RelBind) 
     else
       #[(targetProp, pure)]
 
+  let mut nested : Array MissingBridge := #[]
   for entry in entries do
     for (goalTy, wrap) in targets do
       let savedMeta : Meta.SavedState ← Meta.saveState
@@ -2336,6 +2317,7 @@ partial def synthTermRel (R : Expr) (t_abs t_conc : Expr) (ctx : Array RelBind) 
       match attempt? with
       | some res => return res
       | none =>
+        if nested.isEmpty then nested := (← get).extract savedMissing.size
         savedMeta.restore
         set savedMissing
 
@@ -2365,11 +2347,16 @@ partial def synthTermRel (R : Expr) (t_abs t_conc : Expr) (ctx : Array RelBind) 
             else
               ok := false; break
         if ok then pure (some prf) else pure none
-      catch _ =>
-        set savedMissing
-        pure none
-      if let some prf := cong? then
-        return prf
+      catch _ => pure none
+      if let some prf := cong? then return prf
+      if nested.isEmpty then nested := (← get).extract savedMissing.size
+      set savedMissing
+
+  -- Keep the missing leaf inside a registered bridge or congruence, instead of
+  -- asking for another copy of the already available outer operation.
+  if !nested.isEmpty then
+    for mb in nested do recordMissing mb
+    throwError "missing parametricity bridge: {nested[0]!.suggestedDecl}"
 
   -- Rule 6: Missing leaf bridge — emit exact minimal required relational bridge!
   let mb ← buildMissingBridge R t_abs t_conc
@@ -2382,7 +2369,7 @@ end
 theorem term `thmAbs : T_abs`, and a target concrete proposition `targetType : Prop`,
 constructs a kernel-checkable proof term of `targetType` directly by composing
 `transfer_forall[_domain]`, `transfer_exists[_with_valid]`, `Rel.arr`, and `@[parametric]`
-bridges in $O(|T|)$ without tactic search.
+bridges without tactic search.
 
 When a leaf operation lacks a `@[parametric]` bridge, returns `.missingBridges` containing
 the exact required `Rel.arr ... op_abs op_conc` bridge type(s). -/
@@ -2430,10 +2417,19 @@ private def elabRelList (relsStx : Option (Syntax.TSepArray `term ",")) : TermEl
       out := out.push (← instantiateMVars e)
     return out
 
-private def formatMissingBridges (bridges : Array MissingBridge) (detail : String) : String :=
-  let lines := bridges.map (fun b => s!"  {b.suggestedDecl}")
-  s!"transport_parametric: missing parametricity bridge(s) ({detail}):\n" ++
-    String.intercalate "\n" lines.toList
+/-- The worker uses the diagnostic tag, independent of diagnostic layout and truncation. -/
+def bridgeSignatures (msg : MessageData) : Array String :=
+  match msg.kind with
+  | .str `transport.missingBridges data =>
+    (Json.parse data >>= fromJson?).toOption.getD #[]
+  | _ => #[]
+
+private def formatMissingBridges (bridges : Array MissingBridge) (detail : String) : MessageData :=
+  let signatures := bridges.map (·.suggestedDecl)
+  let tag := Name.str `transport.missingBridges (toJson signatures).compress
+  .tagged tag <| MessageData.ofFormat <| Format.text <|
+    s!"transport_parametric: missing parametricity bridge(s) ({detail}):\n  " ++
+      String.intercalate "\n  " signatures.toList
 
 /-- Tactic syntax: `transport_parametric [R₁, R₂] using thm_abs` (or `transport_parametric using thm_abs`).
 Directly assigns the current goal with a kernel-checked parametricity proof term (no tactic search!). -/

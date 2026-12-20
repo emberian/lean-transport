@@ -1,144 +1,184 @@
-# transport: carry a Lean 4 tree across a representation change
+# lean-transport v0.2
 
-Run `transport` after you change a shared definition, for example widening a felt to eight felts
-or bumping a geometry extent. It re-elaborates every declaration downstream of the change, in
-dependency order. Where a declaration breaks, it repairs it mechanically where it can. It then
-reports a census: each command in the change's reach is closed, repaired, re-typed, rewritten,
-or left as a residual goal with its location.
+`transport` follows a change through a Lean 4 project. It can repair proofs, show which theorems
+still compile after a specification changes, and group failures that need the same bridge lemma.
+The repository pins Lean `v4.36.0` and also supports `v4.37.1`. Build the executable with the
+same toolchain as the project under test.
 
-The census is also the answer to "would editing the SPEC reliably turn the proofs about the
-circuit red?". `--no-repair` lists exactly which declarations the edit breaks, one row per
-declaration. Lake's answer is only a list of red modules.
+## Quick start
 
-## Usage
+Build `lean-transport` with `lake build`. In the project you want to check, build the **original**
+sources with Lake, then edit the seed files. Keep the original build artifacts until the audit is
+complete. They supply the reference statements, proofs and axioms.
 
-Run it from the Lean root of a tree whose oleans were built at the old version. `transport`
-never runs `lake build`, and it never writes into `.lake`.
+```bash
+transport=/path/to/lean-transport/.lake/build/bin/transport
 
-    lake env /path/to/transport run --root . --changed Path/To/Changed.lean \
-        [--since REF] [--out DIR] [-j N] [--apply] [worker flags]
+# Count failures before any repairs.
+lake env "$transport" run --changed Example/Model.lean --no-repair --out before
 
-- `--changed F` (repeatable) or `--since REF`: the seed, i.e. the files you edited by hand. With
-  `--since`, these are the `.lean` files that differ from REF, plus untracked ones.
-- `--out DIR` holds:
-  - the shadow oleans;
-  - `reports/<Module>.json`;
-  - `census.json` and `census.md`;
-  - `patched/<path>.lean`, the repaired sources.
-- `--apply` copies the patched sources over the tree.
-- `-j N` sets how many worker processes run at once. Each worker imports its module's whole
-  closure, so budget memory per worker.
+# Try repairs and inspect after/census.md and after/patched/.
+lake env "$transport" run --changed Example/Model.lean --out after \
+  --iso Nat,Model.Packet,Model.pack,Model.unpack,Model.unpack_pack
 
-Worker flags (the change's own vocabulary):
+# Check a specification mutation without repairing proofs.
+lake env "$transport" sensitivity --changed Example/Spec.lean --out audit \
+  --audit-json audit/findings.json --fail-on-survivors
+```
 
-| flag | effect |
+Use `--root DIR` to select the source root (default `.`). Repeat `--changed FILE` for multiple
+seeds or use `--since REF` to include modified and untracked Lean files. Paths passed to
+`--changed` are relative to the source root. Limit concurrent workers with `-j N` (default 8).
+
+The default output directory is `transport-out/`. Use a separate directory per run when comparing
+results. The driver does not build the target project. It writes fresh artifacts under `olean/`
+and links available artifacts for unreached modules in the same package, including
+`.olean.server`, `.olean.private`, `.ir`, `.ir.sig` and `.ilean`. A failed import skips transitive
+dependents. A failed proof can leave Lean's error recovery term in a shadow module so other
+failures can still be diagnosed. Use the shadow directory for diagnosis only.
+
+`run` writes proposed source edits under `patched/`. Add `--apply` to write accepted edits back
+to the project, including when other commands still have residual goals. Incomplete module
+elaboration prevents application. Review the census and run `lake build` on the resulting sources.
+
+## Reading the sensitivity report
+
+The seed delta separates additions, deletions, type changes and body changes. The comparison
+uses 64-bit structural hashes of kernel expressions, ignoring binder names and metadata and
+normalizing universe parameter names. It also compares axiom dependencies within the reached
+graph. The cone combines original and shadow dependencies so a failed proof cannot erase its
+original references.
+
+Consider a theorem `foo_sound : Wrapped n → n ≤ 10`, with `Wrapped n := Spec n` and
+`Spec n := helperGuard n ∧ n ≤ 10`. Removing a check from `helperGuard` can leave the theorem
+green. The audit follows the predicate bodies and reports `foo_sound` as a **type survivor**
+with `helperGuard` in `negativeTriggers`.
+
+| Category | Interpretation |
 |---|---|
-| `--no-repair` | only re-elaborate and count (the "before" census) |
-| `--rename OLD=NEW` | whole-identifier rename, applied only inside commands that break |
-| `--rewrite 'PAT ==> TMPL'` | syntactic term rewrite. `PAT` is a Lean term with `?v` holes, matched structurally on the command's syntax tree; `TMPL` is the replacement text, with `?v` filled in |
-| `--iso OLD,NEW,EMBED,PROJ,LAW` | representation-isomorphism triple (`embed : Old → New`, `proj : New → Old`, section `law`) |
-| `--rel [R_MOD:]R_NAME` | graded binary parametricity relation `R : Rel A B` (uses `Transport.Parametricity` / `transport_parametric` with `--lemma` source theorems and reports minimal missing `@[parametric]` bridges) |
-| `--lemma NAME` | a transport lemma (added to simp-based reproofs and tried as abstract source theorem for `--rel`) |
-| `--tactic TAC` | an extra whole-proof tactic to try |
-| `-D opt=val` | a Lean option, as for `lean -D` |
+| `typeSurvivor` | A statement in the cone still compiles unchanged. Review the specification and its coverage. |
+| `proofSurvivor` | Only the proof is in the cone and it still compiles unchanged. |
+| `refuted` | Elaboration failed inside the cone. This does not establish mathematical falsity. |
+| `collateral` | Elaboration failed outside the cone. |
+| `orthogonal` | An unchanged theorem outside the cone compiled successfully. |
 
-## How it works
+`positiveTriggers` and `negativeTriggers` describe occurrences in the statement. Implication
+premises and negation flip the sign. Equivalence visits each side with both signs. The analysis
+substitutes arguments when following predicate definitions and treats data operations
+conservatively. These signs describe syntax and do not prove semantic monotonicity. A survivor
+can be intentional, for example when the theorem uses only one conjunct.
 
-1. **Reach.** The driver reads every module header in the tree. It takes the reverse-dependency
-   closure of the changed modules and schedules them in topological order.
-2. **Shadow oleans.** Each module runs in its own worker. The worker's `LEAN_PATH` puts
-   `DIR/olean` first, so a module imports its upstream as changed and repaired, never as the
-   stale lake build. A worker writes its module's olean even when residual errors remain. Lean's
-   own error recovery has left each failed proof as `sorryAx`, so everything downstream of a break
-   is still elaborated and counted; a break does not hide what is behind it. If a module's header
-   cannot be imported, its dependents are reported as blocked. They are never elaborated against
-   a stale olean.
-3. **Command by command.** The worker elaborates each command with `Elab.async false`. When a
-   command errors, the worker retries it from the state just before it, trying these repairs in
-   order:
-   1. **Change-implied edits** (`rewritten`): `--rename`, then `--rewrite`. These are kept even
-      when they are not enough on their own, because the old spelling no longer exists.
-   2. **Pin re-typing** (`retyped`):
-      - `#guard a == lit` or `#guard a = lit`;
-      - a closed `theorem t : a = lit` or `example : a = lit`;
-      - a `#guard_msgs` docstring.
+`sensitivity` disables repairs and generation. A successful audit returns 0 even when some
+theorems break. `--fail-on-survivors` returns 1 for either class of survivor. `run` returns 1
+for unresolved commands. Both modes fail if elaboration is incomplete.
 
-      In each case the literal side becomes what the changed definitions now compute (`#eval a`,
-      or the generated message). This CHANGES A STATEMENT. That is what a concrete-data pin is
-      for, and the census prints every old -> new for review. A literal is a closed term made of
-      literals and data constructors (`some`, `none`, `true`, lists). A statement with any other
-      identifier on its right is never re-typed.
-   3. **Reproof** (`repaired`): the statement is kept and only the proof term is replaced. The
-      tool first tries the original proof followed by `all_goals first | rfl | omega |
-      simp_all [lemmas] | grind`. Then it tries whole proofs:
-      - `simp [lemmas]`, `simp_all [lemmas]`, `omega`, `simp [lemmas] <;> omega`, `rfl`, `grind`;
-      - `decide` or `native_decide`, only if the original proof already used it, because
-        concrete-data checks stay compiled;
-      - any `--tactic`.
+## Proof repair
 
-   The first candidate that elaborates with no error is kept, and the rest of the file is
-   elaborated after it. Otherwise the command is a **residual**: its errors (the unsolved goals,
-   in Lean's own words) and its location go into the census.
-4. **Generated regions.** In a source region written like this:
+Each worker elaborates commands synchronously. On a failure it retries candidates from the
+previous Lean command state. It targets the failing subterm or tactic step before replacing the
+surrounding proof. This preserves earlier witnesses, local definitions and case splits. The
+worker also handles equation arms, `where` declarations, structure fields and field defaults.
 
-       -- transport:gen Some.generator
-       ...
-       -- transport:end
+| Flag | Effect |
+|---|---|
+| `--no-repair` | Report original breakage without editing commands. |
+| `--iso OLD,NEW,EMBED,PROJ,LAW` | Try embedding or projecting the failing term. Add the section law `∀ x, PROJ (EMBED x) = x` to simplification. |
+| `--lemma NAME` | Supply a simplification lemma or source theorem for relational transfer. Repeat for multiple theorems. |
+| `--rel [MODULE:]RELATION` | Try type-directed transfer with the supplied relations and `--lemma` sources. |
+| `--rename OLD=NEW` | Rename identifier components in failing commands. |
+| `--rewrite 'PAT ==> TEMPLATE'` | Match a Lean term pattern with `?v` holes and substitute the captured source into the template. |
+| `--tactic TAC` | Add a tactic to the step and whole-proof candidates. |
+| `--strict-statements` | Check repaired theorem statements against the baseline. This is the default. |
+| `--allow-type-change` | Permit type changes while retaining axiom checks. |
+| `-D opt=val` | Set a Lean option. |
 
-   the text between the two marker lines IS the output of the `String`-valued Lean term
-   `Some.generator`, evaluated in the environment just before the region. The term is usually a
-   `def` in an upstream module that reads the one source of truth, such as an extent. The worker
-   regenerates the region before elaborating it. Literal walks that proofs need unrolled (so every
-   positional fact is `rfl`) therefore follow the definition they are unrolled from. The generator
-   is Lean, and it reads the real definition, not a regex over the source.
+Every successful proof candidate, including a direct rewrite, goes through the ratchet.
+It compares theorem types with the baseline and rejects `sorryAx` and newly introduced
+nonstandard axioms. The standard logic allowance covers `propext`, `Quot.sound` and
+`Classical.choice`. An explicit concrete-data pin such as `theorem extent_pin : extent = 2`
+can be **retyped** to the newly computed literal. Review these separately because they change
+the assertion. The census includes both versions. The same mechanism can update `#guard` and
+`#guard_msgs`. Regions between `-- transport:gen TERM` and `-- transport:end` are regenerated
+from a Lean expression of type `String`.
 
-## Graded Binary Parametricity (`Transport.Parametricity`)
+## Relational transfer
 
-Beyond syntactic rewrites and `simp` tactic search, `Transport.Parametricity` provides a
-zero-univalence graded binary parametricity & type-directed proof transfer library inspired by
-Trocq (POPL 2024) and Partial Galois Connections (Kappelmann, APLAS 2023):
-
-- **Asymmetric relational grades**: `LeftTotal`, `RightTotal`, `LeftUnique`, `RightUnique`,
-  `DomainLeftTotal`, `DomainRightTotal`, `RelImpliesValid`, Trocq map classes (`HasG2a`,
-  `HasG2b`, `HasM3`), and codec/PER `PartialGalois` + `PartialGaloisConn` / `PartialGaloisEquiv`.
-- **Variance-sensitive relators**: `Rel.arr`, `Rel.darr`, polarity-graded `PropImp` /
-  `PropRevImp` / `PropIff`, logical connectives (`And`, `Or`, `Not`, `Imp`, `Iff`, `Eq`, `Ne`,
-  `LE`, `LT`), and compositional containers (`ListRel`, `ArrayRel`, `OptionRel`, `ExceptRel`,
-  `ProdRel`, `SumRel`, `SubtypeRel`).
-- **Asymmetric quantifier transfer**: `transfer_forall`, `transfer_forall_domain` (injects
-  concrete validity guards `Valid b →` for non-isomorphic / partial representations such as raw
-  `ByteArray`), `transfer_exists`, and `transfer_exists_with_valid`.
-- **`MetaM` type-directed synthesizer**: tag leaf operation bridges with `@[parametric]` (and
-  optional default relations with `@[parametric_rel]`), then synthesize direct kernel-checked
-  proof terms in $O(|T|)$ without tactic search:
+Make `Transport.Parametricity` available on the project's Lake search path, for example by
+adding this package as a local dependency. Register operation bridges with `@[parametric]`.
+The following example uses the modules in [the test fixture](tests/fixture/Fixture).
 
 ```lean
 import Transport.Parametricity
-open Transport.Parametricity
+import Fixture.Model
 
-theorem conc_conservation :
-    ∀ (buf : ByteArray), ValidBuf buf → ∀ (amt : Nat),
-      bufTotalBalance (bufTransferPair buf amt) = bufTotalBalance buf := by
-  transport_parametric [BufRel] using abs_conservation
+open Transport.Parametricity Fixture.Model
 
-#transport_parametric [BufRel] abs_conservation as conc_conservation_cmd :
-  ∀ (buf : ByteArray), ValidBuf buf → ∀ (amt : Nat),
-    bufTotalBalance (bufTransferPair buf amt) = bufTotalBalance buf
+def Matches : Rel Nat Box := fun n b => n = b.value
+instance : RightTotal Matches := ⟨fun b => ⟨b.value, rfl⟩⟩
+
+@[parametric] theorem read_bridge : Rel.arr Matches Eq score readBox := by
+  intro n b h
+  change n = b.value at h
+  unfold score readBox
+  omega
+
+theorem read_pos : ∀ b : Box, readBox b > 0 := by
+  transport_parametric [Matches] using positive
 ```
 
-When a leaf operation lacks a `@[parametric]` bridge, `synthesizeRelTransfer` emits the exact
-minimal required relational bridge `Rel.arr ... op_abs op_conc`.
+To try the fixture's registered bridge on failing clients of `Fixture.Model`, run the following
+from the fixture root after building the baseline and changing the model.
 
-## Census statuses
+```bash
+lake env "$transport" run --changed Fixture/Model.lean \
+  --rel Fixture.Bridges:Fixture.Bridges.Matches --lemma Fixture.Model.positive
+```
 
-- `closed`: re-elaborated against the changed upstream with no error and no edit.
-- `broken`: errored, with `--no-repair` set.
-- `rewritten`: the change's renames or rewrites, or a regenerated region, were enough.
-- `retyped`: a pin's literal side was re-typed (the statement changed; review the old -> new).
-- `repaired`: the proof was replaced and the statement is untouched.
-- `residual`: no strategy closed it. A person takes it from here.
+The driver schedules reached relation modules before their clients and avoids importing a
+relation module into its own dependencies. Patches include the additional imports. For a single
+file use `transport worker MOD FILE OLEAN REPORT PATCHED` with the same worker flags. Provide
+fresh upstream artifacts on `LEAN_PATH`. A worker returns 0 when it writes a usable shadow
+module, even if the report contains residual goals.
 
-The gate for a change: `broken` with `--no-repair`, against `residual` after the repair run, on
-the same seed. Before either, run a control: the seed files named as changed but left unedited.
-It must report zero `broken`, apart from errors that already exist in the tree, and it is what
-shows that the worker's elaboration agrees with `lake build`.
+The synthesizer builds proof terms using asymmetric totality and uniqueness assumptions.
+For example, a decoder with invalid inputs can support universal transfer under a validity
+guard via `DomainRightTotal`. The [Lean tests](tests/ParametricityTest.lean) exercise guarded
+quantifiers, noncanonical encodings, higher-order container operations, missing bridges
+and axiom checks. The library draws on [Trocq](https://arxiv.org/abs/2310.14022) and
+[partial Galois connections](https://arxiv.org/abs/2303.05244).
+
+## Reports and CI
+
+`reports/<Module>.json` records the worker's command diagnostics and edits.
+`census.json` adds cone annotations, the sensitivity partition, ranked clusters and
+a top-level `findings` array. `census.md` presents these for review.
+`--audit-json PATH` also writes a standalone object containing the same `findings` array.
+Each finding has string fields `severity`, `rule`, `decl` and `detail`, matching the
+`lean-audit-kit` finding format.
+
+| Severity | Rule | Evidence |
+|---|---|---|
+| P0 | `ratchet.statement_changed` | A candidate changed or removed a theorem statement. |
+| P0 | `ratchet.axiom_widened` | A candidate used a disallowed axiom. |
+| P1 | `sensitivity.type_survivor` | An unedited statement still compiles in the change cone. |
+| P2 | `cluster.missing_bridge` | A transfer attempt needs the specified relational lemma. |
+
+Following [Maestro](https://arxiv.org/abs/2610.25920), failures preserve local evidence for
+coordinating repairs across modules. Ordinary goal clusters use normalized pretty-printed goals
+and are heuristic. Parametric clusters group the exact qualified `@[parametric]` signatures
+reported by the synthesizer. Their details include the attempted tactic, diagnostic, remaining
+goals and proposed signature. Duplicate attempts by one declaration count once. The tool
+does not add placeholder proofs for these obligations.
+
+## Build and test
+
+```bash
+lake build
+lake env lean tests/ParametricityTest.lean
+python3 tests/run_tests.py
+```
+
+The integration suite makes a temporary fixture copy and uses the repository toolchain.
+It includes applied-patch builds, negative ratchet tests and replay of a reported bridge.
+
+[Apache License 2.0](LICENSE)

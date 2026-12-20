@@ -1,0 +1,10 @@
+name = "fixture"
+version = "0.1.0"
+defaultTargets = ["Fixture", "Fixture.Bridges", "Fixture.TransferA", "Fixture.TransferB"]
+
+[[lean_lib]]
+name = "Fixture"
+
+[[require]]
+name = "transport"
+path = "../.."
