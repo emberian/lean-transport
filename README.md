@@ -36,7 +36,9 @@ Worker flags (the change's own vocabulary):
 | `--no-repair` | only re-elaborate and count (the "before" census) |
 | `--rename OLD=NEW` | whole-identifier rename, applied only inside commands that break |
 | `--rewrite 'PAT ==> TMPL'` | syntactic term rewrite. `PAT` is a Lean term with `?v` holes, matched structurally on the command's syntax tree; `TMPL` is the replacement text, with `?v` filled in |
-| `--lemma NAME` | a transport lemma, added to every simp-based reproof (e.g. the section law `p_e : p (e x) = x`) |
+| `--iso OLD,NEW,EMBED,PROJ,LAW` | representation-isomorphism triple (`embed : Old → New`, `proj : New → Old`, section `law`) |
+| `--rel [R_MOD:]R_NAME` | graded binary parametricity relation `R : Rel A B` (uses `Transport.Parametricity` / `transport_parametric` with `--lemma` source theorems and reports minimal missing `@[parametric]` bridges) |
+| `--lemma NAME` | a transport lemma (added to simp-based reproofs and tried as abstract source theorem for `--rel`) |
 | `--tactic TAC` | an extra whole-proof tactic to try |
 | `-D opt=val` | a Lean option, as for `lean -D` |
 
@@ -89,6 +91,43 @@ Worker flags (the change's own vocabulary):
    regenerates the region before elaborating it. Literal walks that proofs need unrolled (so every
    positional fact is `rfl`) therefore follow the definition they are unrolled from. The generator
    is Lean, and it reads the real definition, not a regex over the source.
+
+## Graded Binary Parametricity (`Transport.Parametricity`)
+
+Beyond syntactic rewrites and `simp` tactic search, `Transport.Parametricity` provides a
+zero-univalence graded binary parametricity & type-directed proof transfer library inspired by
+Trocq (POPL 2024) and Partial Galois Connections (Kappelmann, APLAS 2023):
+
+- **Asymmetric relational grades**: `LeftTotal`, `RightTotal`, `LeftUnique`, `RightUnique`,
+  `DomainLeftTotal`, `DomainRightTotal`, `RelImpliesValid`, Trocq map classes (`HasG2a`,
+  `HasG2b`, `HasM3`), and codec/PER `PartialGalois` + `PartialGaloisConn` / `PartialGaloisEquiv`.
+- **Variance-sensitive relators**: `Rel.arr`, `Rel.darr`, polarity-graded `PropImp` /
+  `PropRevImp` / `PropIff`, logical connectives (`And`, `Or`, `Not`, `Imp`, `Iff`, `Eq`, `Ne`,
+  `LE`, `LT`), and compositional containers (`ListRel`, `ArrayRel`, `OptionRel`, `ExceptRel`,
+  `ProdRel`, `SumRel`, `SubtypeRel`).
+- **Asymmetric quantifier transfer**: `transfer_forall`, `transfer_forall_domain` (injects
+  concrete validity guards `Valid b →` for non-isomorphic / partial representations such as raw
+  `ByteArray`), `transfer_exists`, and `transfer_exists_with_valid`.
+- **`MetaM` type-directed synthesizer**: tag leaf operation bridges with `@[parametric]` (and
+  optional default relations with `@[parametric_rel]`), then synthesize direct kernel-checked
+  proof terms in $O(|T|)$ without tactic search:
+
+```lean
+import Transport.Parametricity
+open Transport.Parametricity
+
+theorem conc_conservation :
+    ∀ (buf : ByteArray), ValidBuf buf → ∀ (amt : Nat),
+      bufTotalBalance (bufTransferPair buf amt) = bufTotalBalance buf := by
+  transport_parametric [BufRel] using abs_conservation
+
+#transport_parametric [BufRel] abs_conservation as conc_conservation_cmd :
+  ∀ (buf : ByteArray), ValidBuf buf → ∀ (amt : Nat),
+    bufTotalBalance (bufTransferPair buf amt) = bufTotalBalance buf
+```
+
+When a leaf operation lacks a `@[parametric]` bridge, `synthesizeRelTransfer` emits the exact
+minimal required relational bridge `Rel.arr ... op_abs op_conc`.
 
 ## Census statuses
 
