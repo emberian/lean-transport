@@ -185,6 +185,7 @@ end Fixture.Rep
 
         # Check surgical mid-proof repair on `certified_roundtrip`:
         cert_rec = by_name["Fixture.Downstream.certified_roundtrip"]
+        assert cert_rec["trustTier"] == "tactic"
         assert cert_rec["status"] == "repaired", f"Expected repaired, got {cert_rec}"
         assert any(
             e["strategy"].startswith("surgical:") for e in cert_rec["edits"]
@@ -474,6 +475,7 @@ end Fixture.Bridges"""))
         assert len(transfers) == 2 and not c9["clusters"], c9
         for rec in transfers:
             assert rec["status"] == "repaired" and "parametric:" in rec["edits"][0]["strategy"], rec
+            assert rec["trustTier"] == rec["edits"][0]["trustTier"] == "certified", rec
             assert rec["inTypeCone"] and rec["sensitivity"] is None, rec
         target = work_root / "Fixture/TransferA.lean"
         patched = target.read_text()
@@ -488,12 +490,50 @@ end Fixture.Bridges"""))
                  *rel], cwd=work_root)
         rec, = json.loads(report.read_text())["records"]
         assert rec["status"] == "repaired" and "parametric:" in rec["edits"][0]["strategy"], rec
+        assert rec["trustTier"] == rec["edits"][0]["trustTier"] == "certified", rec
         assert standalone.read_text() == patched
         target.write_text(patched)
         audited = run_cmd(["lake", "env", "lean", "--stdin"], cwd=work_root,
                           stdin="import Fixture.TransferA\n#print axioms Fixture.TransferA.read_pos\n")
         assert "sorryAx" not in audited.stdout and "read_pos" in audited.stdout
         print("      PASS: applied and standalone patches agree and compile without sorry.")
+
+        print("[extra] Checking type-directed iso edits and projections...")
+        typed = tmp_path / "Typed.lean"
+        typed.write_text("""structure Packet where
+  value : Nat
+theorem sectionLaw (x : Nat) : (Packet.mk x).value = x := rfl
+structure Batch where
+  items : List Nat
+def send (x : Nat) : Packet := x
+def receive (x : Packet) : Nat := x
+def incoming (x : Option Packet) : Option Nat := x
+def outgoing (x : List Nat) : List Packet := x
+def items (batch : Batch) : List Packet := batch.items
+def count (batch : Batch) := List.length (α := Packet) batch.items
+def nested (x : Except Nat (Array Packet)) : Except Nat (Array Nat) := x
+def bad (x : String) : Packet := x
+""")
+        report = tmp_path / "typed.json"
+        patch = tmp_path / "TypedPatched.lean"
+        checked = run_cmd(["lake", "env", str(TRANSPORT_BIN), "worker", "Typed",
+                           str(typed), str(tmp_path / "Typed.olean"), str(report), str(patch),
+                           "--iso", "Nat,Packet,Packet.mk,Packet.value,sectionLaw"], cwd=work_root)
+        assert "backtrace:" not in checked.stderr, checked.stderr
+        rows = {r["name"]: r for r in json.loads(report.read_text())["records"]}
+        for name, conversion in [("send", "Packet.mk"), ("receive", "Packet.value"),
+                                 ("incoming", "Option.map Packet.value"),
+                                 ("outgoing", "List.map Packet.mk"),
+                                 ("items", "List.map Packet.mk"), ("count", "List.map Packet.mk"),
+                                 ("nested", "Except.map (Array.map Packet.value)")]:
+            row = rows[name]
+            assert row["status"] == "repaired" and row["trustTier"] == "tactic", row
+            edit, = row["edits"]
+            assert edit["trustTier"] == "tactic" and conversion in edit["new"], row
+            assert edit["old"] == ("batch.items" if name in {"count", "items"} else "x"), row
+        assert rows["bad"]["status"] == "residual" and not rows["bad"]["edits"]
+        run_cmd(["lake", "env", "lean", "--stdin"], cwd=work_root,
+                stdin=patch.read_text().split("def bad")[0])
 
         print("[10/10] Checking transitive import failure and shadow reuse...")
         rep = work_root / "Fixture/Rep.lean"
@@ -510,6 +550,11 @@ end Fixture.Bridges"""))
         failure = transport("sensitivity", "TransferA", out1, rc=1)
         assert failure["reached"] == 1 and failure["modules"][0]["headerError"]
         print("      PASS: stale artifacts could not hide a missing import.")
+
+    print("[extra] Checking monadic refinement, program synthesis and proof axioms...")
+    checked = run_cmd(["lake", "env", "lean", "tests/MonadAndAutorefTest.lean"], cwd=REPO_ROOT)
+    assert "writeAll_writeSynth_rel" in checked.stdout and "replacePass" in checked.stdout
+    assert not any(ax in checked.stdout for ax in ("sorryAx", "Classical.choice")), checked.stdout
 
     param_test = REPO_ROOT / "tests" / "ParametricityTest.lean"
     assert param_test.exists()
