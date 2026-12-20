@@ -651,6 +651,14 @@ end Fixture.Screen
     assert "[OK] Datatype and lifting axioms" in checked.stdout, checked.stdout
     assert "sorryAx" not in checked.stdout and "uses `sorry`" not in checked.stdout
 
+    print("[extra] Checking indexed transport and choice-free coinduction...")
+    checked = run_cmd(["lake", "env", "lean", "tests/IndexedAndCoinductiveTest.lean"], cwd=REPO_ROOT)
+    audit = checked.stdout + checked.stderr
+    for name in ("Vec.rel_comp", "HasType.rel_iff", "Step.rel_sim", "gpaco_cofix",
+                 "streamEquiv", "divergingSimulation", "evalTransfer"):
+        assert name in audit, audit
+    assert not any(ax in audit for ax in ("sorryAx", "Classical.choice")), audit
+
     print("\nALL 10 END-TO-END TRANSPORT SUITES PASSED!")
     return 0
 

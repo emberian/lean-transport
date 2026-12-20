@@ -308,6 +308,63 @@ The dual operation uses `CoalgConfig` and `corec`.
 and compiled IR calls, reporting a dependency path on failure. Run it in the
 defining module so Lean has the full bodies and compiler output available.
 
+## Indexed families and judgments
+
+```lean
+import Transport
+open Transport.Parametricity
+
+inductive Vec (α : Type u) : Nat → Type u where
+  | nil : Vec α 0
+  | cons {n} : α → Vec α n → Vec α (n+1)
+
+#derive_indexed_rel Vec
+
+example {A B : Type} {R : Rel A B} {x : A} {y : B} (h : R x y) :
+    Vec.Rel R Eq (.cons x .nil) (.cons y .nil) := by zip
+```
+
+The arguments of `Vec.Rel` relate elements and lengths respectively.
+Each constructor checks the result indices and relates recursive children.
+`rel_index` recovers the length relation. For multiple indices use
+`rel_index0`, `rel_index1` and so on. A data index whose type depends on
+earlier indices is paired with its prefix in a dependent sum. For example,
+the second relation for `(n : Nat) → Fin n → Type` acts on `Σ n, Fin n`.
+
+`rel_comp` combines two proofs sharing a middle value. For direct payloads
+and parameter-independent indices, `rel_split` constructs a middle value
+at equal indices. There is no general splitting rule for arbitrary index
+relations. A length witness alone need not yield a vector of that length
+with the required elements. The command supports one family with direct
+recursion, including tables with fields of type `Fin n → α`. It rejects
+nested recursive fields. Fixed dependent fields use heterogeneous equality.
+
+For a judgment `J` with independent index domains, the final index is the
+output. Supply an instance of `J.Rules` for the index relations and target
+judgment. Each constructor gets one obligation with simulation hypotheses
+for its recursive premises. `J.rel_sim` then builds a related output for
+any related inputs. `J.rel_forward` identifies a specified output using
+`RightUnique`. Use `J.rel_iff` with rules in both directions and uniqueness
+on both sides. `J.rel_total` also constructs representatives of the inputs
+given left totality. The target of `rel_sim` can be a separate predicate.
+
+## Coinduction up to compatible relations
+
+Open `Transport.Coinductive` to use `RelFn`, `gfp`, `paco` and `gpaco`.
+This library specializes the [generalized parameterized coinduction rules](https://github.com/snu-sf/paco/blob/master/src/gpaco2.v)
+to the companion closure. In a proof of `gfp F x y`, start with
+`gpaco_init` and apply `gpaco_cofix` to a candidate relation. The new
+hypothesis is guarded. Use `gpaco_step` to take a productive step before
+closing a recursive goal with `gpaco_done`. Use `gpaco_clo` with a proof of
+`Compat F G` to apply an up-to technique.
+
+`bisim_diag`, `bisim_inv` and `bisim_comp` apply to labelled transition
+systems. For effectful machines, `machine_context` uses the bind and pure
+laws of `MonadRel` and requires a proof that both contexts commute with
+transitions. The [examples](tests/IndexedAndCoinductiveTest.lean) transfer
+an intrinsic evaluator and prove that a counter emits every natural number
+in order using a coinductive hypothesis about just the initial state.
+
 ## Reports and CI
 
 Each accepted edit records a `trustTier`. A successful relational transfer is
