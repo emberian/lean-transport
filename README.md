@@ -237,6 +237,64 @@ Use `set_option trace.Transport.refinement true` to inspect rule selection.
 The [examples](tests/MonadAndAutorefTest.lean) include an exception-throwing
 loop, a validity guard on an array table and checks for proof dependencies.
 
+## Deriving datatype relations and lifting programs
+
+```lean
+import Transport
+open Transport.Parametricity
+
+inductive Tree (α : Type) where
+  | leaf : α → Tree α
+  | fork : Tree α → Tree α → Tree α
+
+#derive_bnf Tree
+#check Tree.rel_mono
+#check Tree.recOn_rel
+
+structure Handle where
+  num : Nat
+@[parametric_rel] abbrev handleRel := Rel.cograph Handle.num
+
+def step (n : Nat) := n + 1
+#lift_def advance : Handle → Nat from step
+#check step_advance_rel
+example : advance ⟨2⟩ = 3 := rfl
+```
+
+`#derive_bnf` reads a single non-indexed datatype with type parameters and
+independent constructor fields. It generates an executable map, an inductive
+relator, equality, inclusion, inverse, composition and graph laws, four grade
+instances and registered bridges for constructors, record projections and
+constant-motive eliminators. Nested lists, arrays, options, sums, products,
+exceptions and functions with a fixed domain are supported. Splitting
+relational composition through a function space uses classical choice.
+The map itself computes without choice.
+
+For closed records use `#derive_transport Old New via [balance ↦ funds]`.
+Other fields match by name, in any order. Register the field relations using
+`@[parametric_rel]` first. The generated `Old_New_Rel_Valid` combines the
+field domains. When a source proof must be reconstructed, the guard asks for
+data satisfying the source invariant. The [account example](tests/BnfAndLiftTest.lean)
+transports a theorem across a bounded representation with an erased proof.
+
+`#lift_def` uses an encoder (`HasG2a`) for outputs and a decoder
+(`HasG2b R.inv`) for inputs, composing them through arrows and derived
+datatypes. It accepts a full signature relation after `via` and emits a
+registered theorem and a simp equation. `#register_fast_impl spec fast := proof`
+registers a kernel-checked compiler rewrite when both functions have the same
+type. The default equality proof is `rfl`.
+
+For a change of inductive carrier, supply two initial polynomial algebras
+as `cfg : Transport.AlgConfig A B Old New`. Register the graph with
+`#derive_transport Old New via cfg`. For a definition `f := oldAlg.fold step`,
+`#lift_def g : New → Result from f via cfg` specializes the same step on
+the target algebra. The configuration appears only in the correctness proof.
+The dual operation uses `CoalgConfig` and `corec`.
+`#assert_no_scar Old toOld ofOld in g g.code` traces kernel types and bodies
+and compiled IR calls, reporting a dependency path on failure. Run it in the
+defining module so Lean has the full bodies and compiler output available.
+
+
 ## Reports and CI
 
 Each accepted edit records a `trustTier`. A successful relational transfer is
