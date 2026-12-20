@@ -17,11 +17,17 @@ open Parametricity
 public section
 namespace EUnif
 
-@[eunif_hint] theorem comp_eq {A B : Sort _} (R : Rel A B) : Rel.comp R Eq = R := by
+-- These also work when one summand is schematic. Arithmetic dischargers
+-- deliberately refuse to run with unresolved operands.
+@[eunif_hint] theorem nat_add (a b : Nat) : a + b = b + a := Nat.add_comm a b
+@[eunif_hint] theorem int_add (a b : Int) : a + b = b + a := Int.add_comm a b
+@[eunif_hint] theorem bv_add {w} (a b : BitVec w) : a + b = b + a := BitVec.add_comm a b
+
+@[eunif_hint] theorem comp_eq {A : Sort _} {B : Sort _} (R : Rel A B) : Rel.comp R Eq = R := by
   funext a b
   exact propext ⟨fun ⟨_, h, e⟩ => e ▸ h, fun h => ⟨b, h, rfl⟩⟩
 
-@[eunif_hint] theorem eq_comp {A B : Sort _} (R : Rel A B) : Rel.comp Eq R = R := by
+@[eunif_hint] theorem eq_comp {A : Sort _} {B : Sort _} (R : Rel A B) : Rel.comp Eq R = R := by
   funext a b
   exact propext ⟨fun ⟨_, e, h⟩ => e ▸ h, fun h => ⟨a, rfl, h⟩⟩
 
@@ -53,13 +59,24 @@ attribute [eunif_hint] Parametricity.Rel.inv_inv
     · exact .none
     · exact .some rfl
 
-@[eunif_hint] theorem prod_eq {A B : Type _} : ProdRel (@Eq A) (@Eq B) = Eq := by
+@[eunif_hint] theorem prod_eq {A : Type _} {B : Type _} : ProdRel (@Eq A) (@Eq B) = Eq := by
   funext x y
   exact propext ⟨fun h => Prod.ext h.1 h.2, by rintro rfl; exact ⟨rfl, rfl⟩⟩
 
 @[eunif_hint] theorem array_eq {A : Type _} : ArrayRel (@Eq A) = Eq := by
   funext x y
   simp [ArrayRel, list_eq]
+
+@[eunif_hint] theorem arr_eq {A : Sort _} {B : Sort _} : Rel.arr (@Eq A) (@Eq B) = Eq := by
+  funext f g
+  exact propext ⟨fun h => funext fun x => h x x rfl, by rintro rfl _ _ rfl; rfl⟩
+
+-- As with Lean's grind marker, keep the evidence but delaborate it to a
+-- replayable tactic instead of the reflected arithmetic certificate.
+theorem omegaProof {p : Prop} (h : p) : p := h
+
+@[app_unexpander omegaProof]
+meta def unexpandOmega : Lean.PrettyPrinter.Unexpander := fun _ => `(by omega)
 
 end EUnif
 end
@@ -97,7 +114,9 @@ private def refl? (a b : Expr) : MetaM (Option Expr) := do
 /-- Ignore βη, annotations and all differences between schematic names.
 The dummy expression is only compared structurally, never used to construct a proof. -/
 def progressKey (s : Expr) : MetaM Expr := do
-  let s ← Sym.etaReduceAll (← Core.betaReduce (← instantiateMVars s).consumeMData)
+  let clean ← Core.transform (← instantiateMVars s) (pre := fun e =>
+    return if e.isMData then .visit e.consumeMData else .continue)
+  let s ← Sym.etaReduceAll (← Core.betaReduce clean)
   return s.replace fun e => if e.isMVar then some (.mvar ⟨.anonymous⟩) else none
 
 private def solvePremise (solve : Solver) (ty : Expr) : MetaM (Option Expr) := do
@@ -107,6 +126,11 @@ private def solvePremise (solve : Solver) (ty : Expr) : MetaM (Option Expr) := d
   if ty.isAppOfArity ``Iff 2 then
     let some h ← solve ty.appFn!.appArg! ty.appArg! | return none
     return some (← mkAppM ``Iff.of_eq #[h])
+  if ty.isForall then
+    return ← forallTelescope ty fun xs body => do
+      let some (_, a, b) := body.eq? | return none
+      let some h ← solve a b | return none
+      return some (← mkLambdaFVars xs h)
   return none
 
 private def useHint (hint : Hint) (solve : Solver) (lhs rhs : Expr) : MetaM (Option Expr) :=
@@ -174,6 +198,7 @@ private def arithmetic (lhs rhs : Expr) : MetaM (Option Expr) := commitWhenSomeN
     Core.checkSystem "Transport.EUnif"
     let h ← instantiateMVars goal
     if h.hasExprMVar || h.hasSorry then return none
+    if ok.isSome then return some (← mkAppM ``omegaProof #[h])
     return some h
 
 private def congruence (solve : Solver) (lhs rhs : Expr) : MetaM (Option Expr) :=
@@ -186,8 +211,16 @@ private def congruence (solve : Solver) (lhs rhs : Expr) : MetaM (Option Expr) :
         return some (← mkAppM ``funext #[← mkLambdaFVars #[x] h])
     let argsL := lhs.getAppArgs
     let argsR := rhs.getAppArgs
-    unless argsL.size > 0 && argsL.size == argsR.size do return none
-    let some head ← refl? lhs.getAppFn rhs.getAppFn | return none
+    unless lhs.isApp && rhs.isApp do return none
+    let head? ← if argsL.size == argsR.size then refl? lhs.getAppFn rhs.getAppFn else pure none
+    let some head := head? | do
+      -- A hint may relate partially applied operators, e.g. (R.comp Eq) and R
+      -- inside (R.comp Eq) x y. Peel their common suffix before looking it up.
+      unless ← defeq (← inferType lhs.appFn!) (← inferType rhs.appFn!) do return none
+      discard <| defeq lhs.appArg! rhs.appArg!
+      let some f ← solve lhs.appFn! rhs.appFn! | return none
+      let some arg ← solve lhs.appArg! rhs.appArg! | return none
+      return some (← mkCongr f arg)
     -- Later arguments may determine parameters of earlier mismatches.
     for a in argsL, b in argsR do discard <| defeq a b
     let mut h := head
@@ -265,6 +298,7 @@ end EUnif
 /-- Unify modulo proved equations. Failure restores the input metavariable context. -/
 def eUnify (lhs rhs : Expr) (cfg : EUnifCfg := {}) : MetaM (Option Expr) :=
   commitWhenSome? do
+    unless ← isDefEq (← inferType lhs) (← inferType rhs) do return none
     let some p ← EUnif.go cfg (← IO.mkRef cfg.maxBranches) lhs rhs | return none
     let p ← instantiateMVars p
     unless ← isDefEq (← inferType p) (← mkEq lhs rhs) do return none
@@ -334,6 +368,14 @@ elab "eapply " t:term : tactic => withMainContext do
   let g ← getMainGoal
   let some goals ← eApply g e | throwTacticEx `eapply g m!"cannot match {← inferType e}"
   replaceMainGoal goals
+
+/-- Simplify the left side of an equality, then match its right side. -/
+elab &"simps_to" : tactic => liftMetaFinishingTactic fun g => g.withContext do
+  let some (_, lhs, rhs) := (← instantiateMVars (← g.getType)).eq?
+    | throwTacticEx `simps_to g "expected an equality"
+  let some p ← simpsToUnif lhs rhs
+    | throwTacticEx `simps_to g "the left side did not simplify to a matching term"
+  g.assign p
 
 elab "have_simps_to " h:ident " : " t:term : tactic => withMainContext do
   let lhs ← elabTerm t none (mayPostpone := false)

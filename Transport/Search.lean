@@ -223,6 +223,18 @@ instance {α : Type _} : LeftUnique (@Elements α) :=
 @[parametric] theorem toList {α : Type _} :
     Rel.arr (@Elements α) Eq id Array.toList := fun _ _ h => h
 
+@[parametric] theorem toArray {α : Type _} :
+    Rel.arr Eq (@Elements α) id List.toArray := by
+  rintro _ ys rfl
+  simp [Elements]
+
+@[parametric] theorem map {α β : Type _} :
+    Rel.arr (Rel.arr Eq Eq) (Rel.arr (@Elements α) (@Elements β)) List.map Array.map := by
+  intro f g h xs ys e
+  have fg : f = g := funext fun x => h x x rfl
+  simp [Elements] at e ⊢
+  rw [e, fg]
+
 @[parametric] theorem append {α : Type _} :
     Rel.arr (@Elements α) (Rel.arr Elements Elements) (· ++ ·) (· ++ ·) := by
   rintro _ ys rfl _ zs rfl
@@ -418,6 +430,8 @@ private partial def pullTerm (ctx : Ctx) (b : Expr) (pol : Polarity := .pos)
       h ← mkCongrFun h arg
     else
       let v ← pull arg
+      unless ← isDefEq (← inferType v.a) (← inferType arg) do
+        throwError "no matching @[parametric] bridge for {b.getAppFn} at argument {arg}"
       let eq ← castProof v.hab (← mkEq v.a arg)
       a := mkApp a v.a
       h ← mkCongr h eq
