@@ -82,7 +82,7 @@ worker also handles equation arms, `where` declarations, structure fields and fi
 | Flag | Effect |
 |---|---|
 | `--no-repair` | Report original breakage without editing commands. |
-| `--iso OLD,NEW,EMBED,PROJ,LAW` | Try embedding or projecting the failing term. Add the section law `∀ x, PROJ (EMBED x) = x` to simplification. |
+| `--iso OLD,NEW,EMBED,PROJ,LAW` | Match the elaborated and expected types at the error, including projections and nested maps through `Option`, `List`, `Array` and `Except`. Add the section law `∀ x, PROJ (EMBED x) = x` to simplification. |
 | `--lemma NAME` | Supply a simplification lemma or source theorem for relational transfer. Repeat for multiple theorems. |
 | `--rel [MODULE:]RELATION` | Try type-directed transfer with the supplied relations and `--lemma` sources. |
 | `--rename OLD=NEW` | Rename identifier components in failing commands. |
@@ -191,7 +191,58 @@ quantifiers, noncanonical encodings, higher-order container operations, missing 
 and axiom checks. The library draws on [Trocq](https://arxiv.org/abs/2310.14022) and
 [partial Galois connections](https://arxiv.org/abs/2303.05244).
 
+## Effectful refinement
+
+Import `Transport.Autoref` and open `Transport.Parametricity`. Use `monad_rel`
+on two existing programs and `#autoref` to generate the second one.
+
+```lean
+import Transport.Autoref
+open Transport.Parametricity
+
+def reference : StateM Nat Unit := do
+  let x ← get
+  set (x + x)
+
+def fast : StateM Nat Unit := do
+  let x ← get
+  set (x * 2)
+
+@[csimp] theorem reference_eq_fast : reference = fast := by monad_rel
+
+def steps (xs : List Nat) : StateM (List Nat) Unit := do
+  let one ← pure 1
+  for x in xs do
+    modify fun l => (x + one) :: l
+
+#autoref vecSteps from steps via ListArrayRel (@Eq Nat)
+#check steps_vecSteps_rel
+#guard ((vecSteps #[1, 2]).run #[9]).2 == #[3, 2, 9]
+```
+
+`StateTRel P L R` runs the two computations from any pair of states related by
+`P`. The final states must satisfy `P` and the results must satisfy `R` under
+the underlying monad lifting `L`. For a two-run frame property, choose a
+relation that compares just the observable fields. `monad_rel [P]` supplies
+an intermediate relation explicitly. Unsolved leaf obligations remain as goals.
+
+`#autoref` accepts a full relation such as
+`Rel.arr (ListArrayRel Eq) (StateTRel Matches IdRel Eq)` or a base relation
+to lift through function arguments and `StateM`. Omit `via` for homogeneous
+refinement. The command unfolds helpers marked `@[transport_unfold]`, infers
+the concrete type, then searches `@[autoref_rule 200]` lemmas in descending
+priority followed by `@[parametric]` bridges. It simplifies the executable
+term with proved equalities and registers the resulting theorem as a bridge.
+Use `set_option trace.Transport.refinement true` to inspect rule selection.
+The [examples](tests/MonadAndAutorefTest.lean) include an exception-throwing
+loop, a validity guard on an array table and checks for proof dependencies.
+
 ## Reports and CI
+
+Each accepted edit records a `trustTier`. A successful relational transfer is
+`certified`. Other repair strategies, including typed coercion edits and proof
+search, are marked `tactic`. The declaration reports the final strategy's tier
+or `none` when no edit was accepted. All repairs must still re-elaborate.
 
 `reports/<Module>.json` records the worker's command diagnostics and edits.
 `census.json` adds cone annotations, the sensitivity partition, ranked clusters and
